@@ -1,0 +1,576 @@
+use std::{collections::HashMap, path::Path, sync::Mutex};
+
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    ChaCha20Poly1305, Nonce,
+};
+use lanlock_proto::crypto::Secret32;
+use rand_core::{OsRng, RngCore};
+use rusqlite::{params, Connection, OptionalExtension};
+use thiserror::Error;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::{
+    audit::AuditEvent,
+    model::{
+        AttestationPolicy, BeaconClientRecord, ClientIdentity, LocalSecretShare,
+        RegisteredBeaconRelay, RemoteBeaconShare,
+    },
+};
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("database error: {0}")]
+    Db(#[from] rusqlite::Error),
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+    #[error("share encryption/decryption failed")]
+    Crypto,
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("record not found: {0}")]
+    NotFound(String),
+}
+
+fn share_aad(client_id: &Uuid, share_epoch: u64) -> [u8; 24] {
+    let mut aad = [0u8; 24];
+    aad[..16].copy_from_slice(client_id.as_bytes());
+    aad[16..24].copy_from_slice(&share_epoch.to_be_bytes());
+    aad
+}
+
+/// Encrypt a 32-byte share at rest with ChaCha20-Poly1305 bound to `(client_id || share_epoch)`.
+pub fn encrypt_share_at_rest(
+    storage_key: &Secret32,
+    client_id: &Uuid,
+    share_epoch: u64,
+    plaintext_share: &Secret32,
+) -> Result<(Vec<u8>, [u8; 12]), StoreError> {
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let cipher = ChaCha20Poly1305::new(storage_key.as_bytes().into());
+    let aad = share_aad(client_id, share_epoch);
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext_share.as_bytes(),
+                aad: &aad,
+            },
+        )
+        .map_err(|_| StoreError::Crypto)?;
+    Ok((ct, nonce_bytes))
+}
+
+/// Decrypt a 32-byte share at rest into a `Secret32` (zeroized on drop).
+pub fn decrypt_share_at_rest(
+    storage_key: &Secret32,
+    client_id: &Uuid,
+    share_epoch: u64,
+    encrypted_share: &[u8],
+    storage_nonce: &[u8; 12],
+) -> Result<Secret32, StoreError> {
+    let cipher = ChaCha20Poly1305::new(storage_key.as_bytes().into());
+    let aad = share_aad(client_id, share_epoch);
+    let pt = Zeroizing::new(
+        cipher
+            .decrypt(
+                Nonce::from_slice(storage_nonce),
+                Payload {
+                    msg: encrypted_share,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| StoreError::Crypto)?,
+    );
+    Secret32::from_slice(&pt).map_err(|_| StoreError::Crypto)
+}
+
+// ---------- Server StateStore ----------
+
+pub trait ServerStore: Send + Sync {
+    fn upsert_policy(&self, policy: AttestationPolicy) -> Result<(), StoreError>;
+    fn get_policy(&self, policy_id: &Uuid) -> Result<Option<AttestationPolicy>, StoreError>;
+
+    fn upsert_client(&self, client: ClientIdentity) -> Result<(), StoreError>;
+    fn get_client(&self, client_id: &Uuid) -> Result<Option<ClientIdentity>, StoreError>;
+
+    fn put_local_share(&self, share: LocalSecretShare) -> Result<(), StoreError>;
+    fn get_local_share(&self, client_id: &Uuid) -> Result<Option<LocalSecretShare>, StoreError>;
+    fn delete_local_share(&self, client_id: &Uuid) -> Result<(), StoreError>;
+
+    fn upsert_beacon_relay(&self, relay: RegisteredBeaconRelay) -> Result<(), StoreError>;
+    fn get_beacon_relay(
+        &self,
+        beacon_id: &str,
+    ) -> Result<Option<RegisteredBeaconRelay>, StoreError>;
+    fn list_beacon_relays(&self) -> Result<Vec<RegisteredBeaconRelay>, StoreError>;
+
+    fn append_audit(&self, event: &AuditEvent) -> Result<(), StoreError>;
+}
+
+#[derive(Default)]
+struct InMemoryServerInner {
+    policies: HashMap<Uuid, AttestationPolicy>,
+    clients: HashMap<Uuid, ClientIdentity>,
+    shares: HashMap<Uuid, LocalSecretShare>,
+    relays: HashMap<String, RegisteredBeaconRelay>,
+    audits: Vec<AuditEvent>,
+}
+
+#[derive(Default)]
+pub struct InMemoryServerStore {
+    inner: Mutex<InMemoryServerInner>,
+}
+
+impl InMemoryServerStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn audit_events(&self) -> Vec<AuditEvent> {
+        self.inner.lock().unwrap().audits.clone()
+    }
+}
+
+impl ServerStore for InMemoryServerStore {
+    fn upsert_policy(&self, policy: AttestationPolicy) -> Result<(), StoreError> {
+        self.inner
+            .lock()
+            .unwrap()
+            .policies
+            .insert(policy.policy_id, policy);
+        Ok(())
+    }
+
+    fn get_policy(&self, policy_id: &Uuid) -> Result<Option<AttestationPolicy>, StoreError> {
+        Ok(self.inner.lock().unwrap().policies.get(policy_id).cloned())
+    }
+
+    fn upsert_client(&self, client: ClientIdentity) -> Result<(), StoreError> {
+        self.inner
+            .lock()
+            .unwrap()
+            .clients
+            .insert(client.client_id, client);
+        Ok(())
+    }
+
+    fn get_client(&self, client_id: &Uuid) -> Result<Option<ClientIdentity>, StoreError> {
+        Ok(self.inner.lock().unwrap().clients.get(client_id).cloned())
+    }
+
+    fn put_local_share(&self, share: LocalSecretShare) -> Result<(), StoreError> {
+        self.inner
+            .lock()
+            .unwrap()
+            .shares
+            .insert(share.client_id, share);
+        Ok(())
+    }
+
+    fn get_local_share(&self, client_id: &Uuid) -> Result<Option<LocalSecretShare>, StoreError> {
+        Ok(self.inner.lock().unwrap().shares.get(client_id).cloned())
+    }
+
+    fn delete_local_share(&self, client_id: &Uuid) -> Result<(), StoreError> {
+        self.inner.lock().unwrap().shares.remove(client_id);
+        Ok(())
+    }
+
+    fn upsert_beacon_relay(&self, relay: RegisteredBeaconRelay) -> Result<(), StoreError> {
+        self.inner
+            .lock()
+            .unwrap()
+            .relays
+            .insert(relay.beacon_id.clone(), relay);
+        Ok(())
+    }
+
+    fn get_beacon_relay(
+        &self,
+        beacon_id: &str,
+    ) -> Result<Option<RegisteredBeaconRelay>, StoreError> {
+        Ok(self.inner.lock().unwrap().relays.get(beacon_id).cloned())
+    }
+
+    fn list_beacon_relays(&self) -> Result<Vec<RegisteredBeaconRelay>, StoreError> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .relays
+            .values()
+            .cloned()
+            .collect())
+    }
+
+    fn append_audit(&self, event: &AuditEvent) -> Result<(), StoreError> {
+        self.inner.lock().unwrap().audits.push(event.clone());
+        Ok(())
+    }
+}
+
+pub struct SqliteServerStore {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteServerStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path_ref = path.as_ref();
+        let conn = Connection::open(path_ref)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if path_ref.exists() {
+                let _ = std::fs::set_permissions(path_ref, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS policies (
+                policy_id TEXT PRIMARY KEY,
+                json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS clients (
+                client_id TEXT PRIMARY KEY,
+                json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS local_shares (
+                client_id TEXT PRIMARY KEY,
+                share_epoch INTEGER NOT NULL,
+                encrypted_share BLOB NOT NULL,
+                storage_nonce BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS beacon_relays (
+                beacon_id TEXT PRIMARY KEY,
+                json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS audit_events (
+                event_id TEXT PRIMARY KEY,
+                json TEXT NOT NULL
+            );",
+        )?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+}
+
+impl ServerStore for SqliteServerStore {
+    fn upsert_policy(&self, policy: AttestationPolicy) -> Result<(), StoreError> {
+        let json = serde_json::to_string(&policy)?;
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO policies (policy_id, json) VALUES (?1, ?2)",
+            params![policy.policy_id.to_string(), json],
+        )?;
+        Ok(())
+    }
+
+    fn get_policy(&self, policy_id: &Uuid) -> Result<Option<AttestationPolicy>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT json FROM policies WHERE policy_id = ?1",
+                params![policy_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    fn upsert_client(&self, client: ClientIdentity) -> Result<(), StoreError> {
+        let json = serde_json::to_string(&client)?;
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO clients (client_id, json) VALUES (?1, ?2)",
+            params![client.client_id.to_string(), json],
+        )?;
+        Ok(())
+    }
+
+    fn get_client(&self, client_id: &Uuid) -> Result<Option<ClientIdentity>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT json FROM clients WHERE client_id = ?1",
+                params![client_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    fn put_local_share(&self, share: LocalSecretShare) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO local_shares (client_id, share_epoch, encrypted_share, storage_nonce)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                share.client_id.to_string(),
+                share.share_epoch as i64,
+                share.encrypted_share,
+                share.storage_nonce.as_slice(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn get_local_share(&self, client_id: &Uuid) -> Result<Option<LocalSecretShare>, StoreError> {
+        let row: Option<(i64, Vec<u8>, Vec<u8>)> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT share_epoch, encrypted_share, storage_nonce FROM local_shares WHERE client_id = ?1",
+                params![client_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match row {
+            None => Ok(None),
+            Some((epoch, encrypted_share, nonce_vec)) => {
+                if nonce_vec.len() != 12 {
+                    return Err(StoreError::Crypto);
+                }
+                let mut storage_nonce = [0u8; 12];
+                storage_nonce.copy_from_slice(&nonce_vec);
+                Ok(Some(LocalSecretShare {
+                    client_id: *client_id,
+                    share_epoch: epoch as u64,
+                    encrypted_share,
+                    storage_nonce,
+                }))
+            }
+        }
+    }
+
+    fn delete_local_share(&self, client_id: &Uuid) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "DELETE FROM local_shares WHERE client_id = ?1",
+            params![client_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    fn upsert_beacon_relay(&self, relay: RegisteredBeaconRelay) -> Result<(), StoreError> {
+        let json = serde_json::to_string(&relay)?;
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO beacon_relays (beacon_id, json) VALUES (?1, ?2)",
+            params![relay.beacon_id, json],
+        )?;
+        Ok(())
+    }
+
+    fn get_beacon_relay(
+        &self,
+        beacon_id: &str,
+    ) -> Result<Option<RegisteredBeaconRelay>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT json FROM beacon_relays WHERE beacon_id = ?1",
+                params![beacon_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    fn list_beacon_relays(&self) -> Result<Vec<RegisteredBeaconRelay>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT json FROM beacon_relays")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
+    fn append_audit(&self, event: &AuditEvent) -> Result<(), StoreError> {
+        let json = serde_json::to_string(event)?;
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO audit_events (event_id, json) VALUES (?1, ?2)",
+            params![event.event_id.to_string(), json],
+        )?;
+        Ok(())
+    }
+}
+
+// ---------- Beacon StateStore ----------
+
+pub trait BeaconStore: Send + Sync {
+    fn upsert_client(&self, record: BeaconClientRecord) -> Result<(), StoreError>;
+    fn get_client(&self, client_id: &Uuid) -> Result<Option<BeaconClientRecord>, StoreError>;
+
+    fn put_remote_share(&self, share: RemoteBeaconShare) -> Result<(), StoreError>;
+    fn get_remote_share(&self, client_id: &Uuid) -> Result<Option<RemoteBeaconShare>, StoreError>;
+
+    fn append_audit(&self, event: &AuditEvent) -> Result<(), StoreError>;
+}
+
+#[derive(Default)]
+struct InMemoryBeaconInner {
+    clients: HashMap<Uuid, BeaconClientRecord>,
+    shares: HashMap<Uuid, RemoteBeaconShare>,
+    audits: Vec<AuditEvent>,
+}
+
+#[derive(Default)]
+pub struct InMemoryBeaconStore {
+    inner: Mutex<InMemoryBeaconInner>,
+}
+
+impl InMemoryBeaconStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn audit_events(&self) -> Vec<AuditEvent> {
+        self.inner.lock().unwrap().audits.clone()
+    }
+}
+
+impl BeaconStore for InMemoryBeaconStore {
+    fn upsert_client(&self, record: BeaconClientRecord) -> Result<(), StoreError> {
+        self.inner
+            .lock()
+            .unwrap()
+            .clients
+            .insert(record.client_id, record);
+        Ok(())
+    }
+
+    fn get_client(&self, client_id: &Uuid) -> Result<Option<BeaconClientRecord>, StoreError> {
+        Ok(self.inner.lock().unwrap().clients.get(client_id).cloned())
+    }
+
+    fn put_remote_share(&self, share: RemoteBeaconShare) -> Result<(), StoreError> {
+        self.inner
+            .lock()
+            .unwrap()
+            .shares
+            .insert(share.client_id, share);
+        Ok(())
+    }
+
+    fn get_remote_share(&self, client_id: &Uuid) -> Result<Option<RemoteBeaconShare>, StoreError> {
+        Ok(self.inner.lock().unwrap().shares.get(client_id).cloned())
+    }
+
+    fn append_audit(&self, event: &AuditEvent) -> Result<(), StoreError> {
+        self.inner.lock().unwrap().audits.push(event.clone());
+        Ok(())
+    }
+}
+
+pub struct SqliteBeaconStore {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteBeaconStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path_ref = path.as_ref();
+        let conn = Connection::open(path_ref)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if path_ref.exists() {
+                let _ = std::fs::set_permissions(path_ref, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS beacon_clients (
+                client_id TEXT PRIMARY KEY,
+                json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS remote_shares (
+                client_id TEXT PRIMARY KEY,
+                json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS audit_events (
+                event_id TEXT PRIMARY KEY,
+                json TEXT NOT NULL
+            );",
+        )?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+}
+
+impl BeaconStore for SqliteBeaconStore {
+    fn upsert_client(&self, record: BeaconClientRecord) -> Result<(), StoreError> {
+        let json = serde_json::to_string(&record)?;
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO beacon_clients (client_id, json) VALUES (?1, ?2)",
+            params![record.client_id.to_string(), json],
+        )?;
+        Ok(())
+    }
+
+    fn get_client(&self, client_id: &Uuid) -> Result<Option<BeaconClientRecord>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT json FROM beacon_clients WHERE client_id = ?1",
+                params![client_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    fn put_remote_share(&self, share: RemoteBeaconShare) -> Result<(), StoreError> {
+        let json = serde_json::to_string(&share)?;
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO remote_shares (client_id, json) VALUES (?1, ?2)",
+            params![share.client_id.to_string(), json],
+        )?;
+        Ok(())
+    }
+
+    fn get_remote_share(&self, client_id: &Uuid) -> Result<Option<RemoteBeaconShare>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT json FROM remote_shares WHERE client_id = ?1",
+                params![client_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    fn append_audit(&self, event: &AuditEvent) -> Result<(), StoreError> {
+        let json = serde_json::to_string(event)?;
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO audit_events (event_id, json) VALUES (?1, ?2)",
+            params![event.event_id.to_string(), json],
+        )?;
+        Ok(())
+    }
+}
