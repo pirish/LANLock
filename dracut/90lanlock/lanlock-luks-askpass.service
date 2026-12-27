@@ -1,0 +1,14 @@
+[Unit]
+Description=LAN Lock Early-Boot Split-Secret LUKS Unlock Agent
+DefaultDependencies=no
+Wants=network-online.target
+After=network-online.target
+Conflicts=initrd-switch-root.target shutdown.target
+Before=initrd-switch-root.target shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/lanlock/lanlock-client askpass --config /etc/lanlock/client.json --ask-dir /run/systemd/ask-password
+RemainAfterExit=no
+StandardOutput=journal+console
+StandardError=journal+console

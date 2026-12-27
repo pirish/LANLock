@@ -1,0 +1,7 @@
+//! Distro-agnostic enrollment, break-glass emergency recovery packaging, initramfs adapters,
+//! online token / offline bundle registration, and Day-1/Day-2 lifecycle workflows.
+
+pub mod breakglass;
+pub mod initramfs;
+pub mod registration;
+pub mod workflow;

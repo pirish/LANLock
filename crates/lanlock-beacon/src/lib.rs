@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod asn;
 pub mod handler;
 
@@ -15,6 +16,7 @@ use lanlock_core::{
     audit::{AuditEvent, AuditSink},
     ratelimit::MonotonicRateLimiter,
     store::BeaconStore,
+    tokens::EnrollmentTokenStore,
 };
 use lanlock_proto::{
     crypto::Secret32,
@@ -106,6 +108,7 @@ pub struct BeaconRuntimeState {
     pub challenges: Arc<Mutex<BeaconChallengeTable>>,
     pub trusted_proxies: Vec<IpNet>,
     pub started_at: Instant,
+    pub token_store: Arc<EnrollmentTokenStore>,
 }
 
 impl BeaconRuntimeState {
@@ -128,6 +131,7 @@ impl BeaconRuntimeState {
             challenges: Arc::new(Mutex::new(BeaconChallengeTable::new(DEFAULT_CHALLENGE_TTL))),
             trusted_proxies: Vec::new(),
             started_at: Instant::now(),
+            token_store: Arc::new(EnrollmentTokenStore::new()),
         }
     }
 
@@ -144,6 +148,9 @@ impl BeaconRuntimeState {
 pub fn build_router(state: Arc<BeaconRuntimeState>) -> Router {
     Router::new()
         .route("/v1/beacon/exchange", post(handler::exchange_handler))
+        .route("/v1/admin/enroll", post(admin::enroll_handler))
+        .route("/v1/admin/rotate", post(admin::rotate_handler))
+        .route("/v1/admin/revoke", post(admin::revoke_handler))
         .with_state(state)
 }
 

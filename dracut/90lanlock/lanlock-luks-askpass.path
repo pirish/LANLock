@@ -1,0 +1,13 @@
+[Unit]
+Description=Watch for systemd-cryptsetup LUKS Password Requests (LAN Lock)
+DefaultDependencies=no
+Conflicts=initrd-switch-root.target shutdown.target
+Before=initrd-switch-root.target shutdown.target
+
+[Path]
+DirectoryNotEmpty=/run/systemd/ask-password
+MakeDirectory=yes
+Unit=lanlock-luks-askpass.service
+
+[Install]
+WantedBy=cryptsetup.target

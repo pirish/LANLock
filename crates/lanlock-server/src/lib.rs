@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod relay;
 pub mod session;
 
@@ -13,6 +14,7 @@ use lanlock_core::{
     audit::{AuditEvent, AuditSink},
     ratelimit::MonotonicRateLimiter,
     store::ServerStore,
+    tokens::EnrollmentTokenStore,
 };
 use lanlock_proto::{
     crypto::Secret32,
@@ -41,6 +43,7 @@ pub struct ServerRuntimeState {
     pub http_client: reqwest::Client,
     pub started_at: Instant,
     pub token_epoch: AtomicU64,
+    pub token_store: Arc<EnrollmentTokenStore>,
 }
 
 impl ServerRuntimeState {
@@ -69,6 +72,7 @@ impl ServerRuntimeState {
                 .expect("failed to build reqwest client"),
             started_at: Instant::now(),
             token_epoch: AtomicU64::new(0),
+            token_store: Arc::new(EnrollmentTokenStore::new()),
         }
     }
 

@@ -10,6 +10,7 @@ workspace = true
 lanlock-proto.workspace = true
 lanlock-core.workspace = true
 
+axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true

@@ -4,7 +4,7 @@ use clap::Parser;
 use ed25519_dalek::SigningKey;
 use lanlock_core::{audit::JsonlFileAuditSink, store::SqliteServerStore};
 use lanlock_proto::crypto::{generate_ed25519_keypair, generate_secret32, Secret32};
-use lanlock_server::{spawn_server, ServerRuntimeState};
+use lanlock_server::{admin::spawn_server_admin_http, spawn_server, ServerRuntimeState};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -15,6 +15,9 @@ use tracing_subscriber::EnvFilter;
 struct Args {
     #[arg(long, default_value = "0.0.0.0:7443")]
     bind: SocketAddr,
+    /// Optional separate HTTP bind address for single-use token enrollment admin API (`/v1/admin/*`).
+    #[arg(long)]
+    admin_bind: Option<SocketAddr>,
     #[arg(long, default_value = "lanlock-server-1")]
     server_id: String,
     #[arg(long, default_value = "lanlock-server.db")]
@@ -65,9 +68,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         audit,
     ));
 
-    let (addr, handle) = spawn_server(args.bind, state).await?;
+    let (addr, handle) = spawn_server(args.bind, Arc::clone(&state)).await?;
     tracing::info!(bind_addr = %addr, "lanlock-server listening");
+    let admin_handle = if let Some(admin_addr) = args.admin_bind {
+        let (a_addr, a_handle) = spawn_server_admin_http(admin_addr, Arc::clone(&state)).await?;
+        tracing::info!(admin_bind_addr = %a_addr, "lanlock-server admin API listening");
+        Some(a_handle)
+    } else {
+        None
+    };
     tokio::signal::ctrl_c().await?;
     handle.abort();
+    if let Some(ah) = admin_handle {
+        ah.abort();
+    }
     Ok(())
 }

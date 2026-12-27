@@ -7,6 +7,7 @@ members = [
     "crates/lanlock-server",
     "crates/lanlock-beacon",
     "crates/lanlock-client",
+    "crates/lanlock-enroll",
 ]
 
 [workspace.package]
@@ -28,6 +29,7 @@ lanlock-core = { path = "crates/lanlock-core" }
 lanlock-server = { path = "crates/lanlock-server" }
 lanlock-beacon = { path = "crates/lanlock-beacon" }
 lanlock-client = { path = "crates/lanlock-client" }
+lanlock-enroll = { path = "crates/lanlock-enroll" }
 
 axum = "0.7"
 axum-server = { version = "0.7", features = ["tls-rustls"] }
@@ -37,6 +39,7 @@ chrono = { version = "0.4", features = ["serde"] }
 ciborium = "0.2"
 clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+flate2 = "1"
 hex = "0.4"
 hkdf = "0.12"
 ipnet = { version = "2", features = ["serde"] }
@@ -49,6 +52,7 @@ rustls = { version = "0.23", features = ["aws_lc_rs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tar = "0.4"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
@@ -76,11 +80,13 @@ lanlock-core.workspace = true
 lanlock-server.workspace = true
 lanlock-beacon.workspace = true
 lanlock-client.workspace = true
+lanlock-enroll.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
 chrono.workspace = true
 ed25519-dalek.workspace = true
+flate2.workspace = true
 hex.workspace = true
 ipnet.workspace = true
 rand.workspace = true
@@ -89,6 +95,7 @@ rcgen.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
+tar.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

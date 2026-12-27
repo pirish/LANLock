@@ -22,6 +22,7 @@ venv/
 *.key
 *.pem
 *.crt
+*.luks.hdr
 *.log
 .env*
 
