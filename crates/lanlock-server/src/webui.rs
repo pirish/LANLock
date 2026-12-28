@@ -11,7 +11,8 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chrono::Utc;
 use lanlock_core::{
     appliance::{
-        AdminAccountRecord, ApplianceMetaRecord, SessionSecurityConfig, SessionSecurityPreset,
+        format_fingerprint_short, format_server_fingerprint_sha256, AdminAccountRecord,
+        ApplianceMetaRecord, EnrollmentDescriptor, SessionSecurityConfig, SessionSecurityPreset,
         MIN_AUDIT_MAX_ENTRIES,
     },
     audit::{AuditComponent, AuditEvent, AuditOutcome},
@@ -621,29 +622,102 @@ async fn clients_get(State(state): State<Arc<ServerRuntimeState>>, headers: Head
         ));
     }
 
+    let active_tokens = state.token_store.list_active();
+    let mut token_rows = String::new();
+    for t in &active_tokens {
+        let uses_txt = match (t.remaining_uses, t.max_uses) {
+            (Some(rem), Some(max)) => format!("{rem} / {max}"),
+            _ => "TTL-reusable".to_string(),
+        };
+        let label_txt = t.label.as_deref().unwrap_or("-");
+        token_rows.push_str(&format!(
+            r#"<tr>
+  <td><code>{tid}</code></td>
+  <td><code>{scope}</code></td>
+  <td>{label}</td>
+  <td>{uses}</td>
+  <td>{exp}s</td>
+  <td>
+    <form class="inline" method="post" action="/clients/enrollment-token/{tid}/revoke">
+      <input type="hidden" name="csrf_token" value="{csrf}">
+      <button type="submit" class="danger">Revoke</button>
+    </form>
+  </td>
+</tr>"#,
+            tid = t.token_id,
+            scope = html_escape(&t.scope.display_name()),
+            label = html_escape(label_txt),
+            uses = html_escape(&uses_txt),
+            exp = t.expires_in_secs,
+            csrf = html_escape(&sess.csrf_token),
+        ));
+    }
+    if token_rows.is_empty() {
+        token_rows.push_str(
+            r#"<tr><td colspan="6" class="muted">No active enrollment or admin tokens.</td></tr>"#,
+        );
+    }
+
+    let policies = state.store.list_policies().unwrap_or_default();
+    let mut policy_options = String::from(r#"<option value="">(Server Default Policy)</option>"#);
+    for p in &policies {
+        policy_options.push_str(&format!(
+            r#"<option value="{pid}">{name} ({pid})</option>"#,
+            pid = p.policy_id,
+            name = html_escape(&p.name),
+        ));
+    }
+
+    let server_pk = state.server_sk().verifying_key().to_bytes();
+    let server_fp = format_server_fingerprint_sha256(&server_pk);
+    let server_fp_short = format_fingerprint_short(&server_fp);
+
     let body = format!(
         r#"<div class="card">
   <h1>Enrolled Clients</h1>
+  <p class="muted">Server Fingerprint: <code>{fp_short}</code> (<code>{fp_full}</code>)</p>
   <table>
     <thead><tr><th>Client</th><th>Group</th><th>Status</th><th>Epoch</th><th>Actions</th></tr></thead>
     <tbody>{rows}</tbody>
   </table>
 </div>
 <div class="card">
-  <h2>Generate Single-Use Enrollment / Admin Token</h2>
+  <h2>Generate Enrollment / Admin Token &amp; Anaconda Descriptor</h2>
   <form method="post" action="/clients/enrollment-token">
     <input type="hidden" name="csrf_token" value="{csrf}">
     <label>Scope</label><br>
     <select name="scope">
-      <option value="enroll">enroll (new client)</option>
+      <option value="enroll">enroll (new client / Anaconda installer)</option>
       <option value="panic_admin">panic_admin (panic arm/clear/reauthorize)</option>
       <option value="policy_admin">policy_admin (duress policy update)</option>
       <option value="audit_read">audit_read (audit log export)</option>
     </select><br>
+    <label>Max Uses (1 = single-use default; 2..100 for Kickstart fleet batches)</label><br>
+    <input type="number" name="max_uses" value="1" min="1" max="100"><br>
     <label>TTL (seconds)</label><br><input type="number" name="ttl_secs" value="900" min="30" max="86400"><br>
+    <label>Optional Label (e.g., rack-a-kickstart)</label><br><input type="text" name="label" maxlength="128" placeholder="single-host or batch label"><br>
+    <label>Optional Policy Hint (for Enrollment Descriptor)</label><br>
+    <select name="policy_id">{policy_options}</select><br>
+    <label>Server Admin URL (for LLDESC1 descriptor)</label><br>
+    <input type="text" name="server_admin_url" value="https://127.0.0.1:8443"><br>
+    <label>Server Unlock Address (for LLDESC1 descriptor)</label><br>
+    <input type="text" name="server_unlock_addr" value="127.0.0.1:7443"><br>
     <button type="submit">Generate Token</button>
   </form>
-</div>"#
+</div>
+<div class="card">
+  <h2>Active Tokens</h2>
+  <table>
+    <thead><tr><th>Token ID</th><th>Scope</th><th>Label</th><th>Uses Remaining</th><th>Expires In</th><th>Action</th></tr></thead>
+    <tbody>{token_rows}</tbody>
+  </table>
+</div>"#,
+        fp_short = html_escape(&server_fp_short),
+        fp_full = html_escape(&server_fp),
+        rows = rows,
+        csrf = html_escape(&sess.csrf_token),
+        policy_options = policy_options,
+        token_rows = token_rows,
     );
     render_page("Clients", Some(&sess), &body).into_response()
 }
@@ -654,10 +728,24 @@ struct IssueTokenForm {
     scope: String,
     #[serde(default = "default_token_ttl")]
     ttl_secs: u64,
+    #[serde(default = "default_token_max_uses")]
+    max_uses: u32,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    policy_id: String,
+    #[serde(default)]
+    server_admin_url: String,
+    #[serde(default)]
+    server_unlock_addr: String,
 }
 
 fn default_token_ttl() -> u64 {
     900
+}
+
+fn default_token_max_uses() -> u32 {
+    1
 }
 
 async fn issue_token_post(
@@ -673,29 +761,141 @@ async fn issue_token_post(
         return r;
     }
     let ttl = Duration::from_secs(form.ttl_secs.clamp(30, 86_400));
+    let label = if form.label.trim().is_empty() {
+        None
+    } else {
+        Some(form.label.trim().to_string())
+    };
     let (scope, reusable) = match form.scope.as_str() {
         "panic_admin" => (TokenScope::PanicAdmin, true),
         "policy_admin" => (TokenScope::PolicyAdmin, false),
         "audit_read" => (TokenScope::AuditRead, true),
         _ => (TokenScope::Enroll, false),
     };
-    let tok = if reusable {
-        state.token_store.issue_reusable(scope, ttl)
+    let (summary, tok) = if reusable {
+        state
+            .token_store
+            .issue_reusable_with_summary(scope, ttl, label)
     } else {
-        state.token_store.issue(scope, ttl)
+        state
+            .token_store
+            .issue_bounded(scope, ttl, form.max_uses.clamp(1, 100), label)
     };
+
+    // Record signed audit entry referencing metadata ONLY (never raw token bytes, FR-035 / U2)
+    let mut ev = AuditEvent::new(
+        AuditComponent::LanLockServer,
+        None,
+        AuditOutcome::EnrollmentTokenIssued,
+        ReasonCode::Ok.as_u16(),
+        state.monotonic_ms(),
+    );
+    ev.trigger_source = Some(format!(
+        "webui_token_issue:{}:id={}:scope={}:max_uses={}",
+        sess.username,
+        summary.token_id,
+        summary.scope.display_name(),
+        summary
+            .max_uses
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| "ttl".to_string())
+    ));
+    state.record_audit(ev);
+
+    let descriptor_block = if scope == TokenScope::Enroll {
+        let admin_url = if form.server_admin_url.trim().is_empty() {
+            "https://127.0.0.1:8443".to_string()
+        } else {
+            form.server_admin_url.trim().to_string()
+        };
+        let unlock_addr = if form.server_unlock_addr.trim().is_empty() {
+            "127.0.0.1:7443".to_string()
+        } else {
+            form.server_unlock_addr.trim().to_string()
+        };
+        let policy_uuid = Uuid::parse_str(form.policy_id.trim()).ok();
+        let pk = state.server_sk().verifying_key().to_bytes();
+        match EnrollmentDescriptor::new(
+            admin_url,
+            unlock_addr,
+            &pk,
+            tok.as_str().to_string(),
+            policy_uuid,
+        )
+        .and_then(|d| d.encode())
+        {
+            Ok(encoded) => format!(
+                r#"<h2>Anaconda Enrollment Descriptor (LLDESC1)</h2>
+  <p class="muted">Paste directly into the LAN Lock Anaconda spoke for zero-typo setup (contains token; treat as secret):</p>
+  <pre>{desc}</pre>"#,
+                desc = html_escape(&encoded),
+            ),
+            Err(e) => format!(
+                r#"<p class="muted">Descriptor unavailable: {err}</p>"#,
+                err = html_escape(&e)
+            ),
+        }
+    } else {
+        String::new()
+    };
+
+    let uses_desc = summary
+        .max_uses
+        .map(|m| format!("Max uses: {m}"))
+        .unwrap_or_else(|| "TTL-reusable".to_string());
+
     let body = format!(
         r#"<div class="card">
   <h1>Issued Bearer Token (Shown Once)</h1>
-  <p class="muted">Scope: <code>{sc}</code> · TTL: {ttl_s}s</p>
+  <p class="muted">Token ID: <code>{tid}</code> · Scope: <code>{sc}</code> · {uses} · TTL: {ttl_s}s</p>
   <pre>{tok}</pre>
+  {descriptor_block}
   <p><a href="/clients" style="color:var(--accent)">&larr; Back to Clients</a></p>
 </div>"#,
+        tid = summary.token_id,
         sc = html_escape(&form.scope),
+        uses = html_escape(&uses_desc),
         ttl_s = ttl.as_secs(),
         tok = html_escape(&tok),
+        descriptor_block = descriptor_block,
     );
     render_page("Enrollment Token", Some(&sess), &body).into_response()
+}
+
+async fn revoke_token_post(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+    AxumPath(token_id): AxumPath<Uuid>,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    let sess = match require_auth(
+        &state,
+        &headers,
+        "POST /clients/enrollment-token/:id/revoke",
+    ) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if let Err(r) = check_csrf(&sess, &form.csrf_token) {
+        return r;
+    }
+    if let Some(revoked) = state.token_store.revoke_by_id(token_id) {
+        let mut ev = AuditEvent::new(
+            AuditComponent::LanLockServer,
+            None,
+            AuditOutcome::EnrollmentTokenRevoked,
+            ReasonCode::Ok.as_u16(),
+            state.monotonic_ms(),
+        );
+        ev.trigger_source = Some(format!(
+            "webui_token_revoke:{}:id={}:scope={}",
+            sess.username,
+            revoked.token_id,
+            revoked.scope.display_name()
+        ));
+        state.record_audit(ev);
+    }
+    Redirect::to("/clients").into_response()
 }
 
 async fn client_lockout_post(
@@ -1967,6 +2167,10 @@ pub fn build_webui_router(state: Arc<ServerRuntimeState>) -> Router {
         .route("/", get(dashboard_get))
         .route("/clients", get(clients_get))
         .route("/clients/enrollment-token", post(issue_token_post))
+        .route(
+            "/clients/enrollment-token/:id/revoke",
+            post(revoke_token_post),
+        )
         .route("/clients/:id/lockout", post(client_lockout_post))
         .route("/clients/:id/reauthorize", post(client_reauthorize_post))
         .route("/clients/:id/revoke", post(client_revoke_post))

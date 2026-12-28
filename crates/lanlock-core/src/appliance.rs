@@ -1,8 +1,11 @@
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub const DEFAULT_AUDIT_MAX_ENTRIES: usize = 10_000;
 pub const MIN_AUDIT_MAX_ENTRIES: usize = 100;
+pub const ENROLLMENT_DESCRIPTOR_PREFIX: &str = "LLDESC1:";
 
 /// Pre-defined Web UI session timeout & brute-force lockout security profiles (`FR-031`, Clarifications Q5).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,4 +126,162 @@ pub struct ApplianceMetaRecord {
 
 fn default_audit_max_entries() -> usize {
     DEFAULT_AUDIT_MAX_ENTRIES
+}
+
+/// Format the canonical server Ed25519 public key fingerprint as `SHA256:<64-lower-hex>` (`FR-032`).
+pub fn format_server_fingerprint_sha256(ed25519_pk: &[u8; 32]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(ed25519_pk);
+    format!("SHA256:{}", hex::encode(hasher.finalize()))
+}
+
+/// Format a human-friendly colon-separated uppercase prefix (`AB:CD:EF:...`) for visual confirmation.
+pub fn format_fingerprint_short(fingerprint_sha256: &str) -> String {
+    let hex_body = fingerprint_sha256
+        .strip_prefix("SHA256:")
+        .or_else(|| fingerprint_sha256.strip_prefix("sha256:"))
+        .unwrap_or(fingerprint_sha256);
+    let prefix: String = hex_body
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(16)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    prefix
+        .as_bytes()
+        .chunks(2)
+        .map(|c| std::str::from_utf8(c).unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Compact `LLDESC1:<base64url>` bootstrap descriptor for zero-typo interactive/Kickstart setup (`FR-032`).
+/// Sensitive because it embeds `enroll_token`; MUST be scrubbed from post-install artifacts (`FR-035`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentDescriptor {
+    pub v: u8,
+    pub server_admin_url: String,
+    pub server_unlock_addr: String,
+    pub server_pk_hex: String,
+    pub server_fp_sha256: String,
+    pub enroll_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<Uuid>,
+}
+
+impl EnrollmentDescriptor {
+    pub fn new(
+        server_admin_url: String,
+        server_unlock_addr: String,
+        server_pk: &[u8; 32],
+        enroll_token: String,
+        policy_id: Option<Uuid>,
+    ) -> Result<Self, String> {
+        let desc = Self {
+            v: 1,
+            server_admin_url,
+            server_unlock_addr,
+            server_pk_hex: hex::encode(server_pk),
+            server_fp_sha256: format_server_fingerprint_sha256(server_pk),
+            enroll_token: enroll_token.trim().to_ascii_lowercase(),
+            policy_id,
+        };
+        desc.validate()?;
+        Ok(desc)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.v != 1 {
+            return Err(format!("unsupported descriptor version {}", self.v));
+        }
+        if !(self.server_admin_url.starts_with("https://")
+            || self.server_admin_url.starts_with("http://"))
+        {
+            return Err("server_admin_url must start with https:// or http://".to_string());
+        }
+        if !self.server_unlock_addr.contains(':') {
+            return Err("server_unlock_addr must be host:port".to_string());
+        }
+        let pk_bytes = hex::decode(self.server_pk_hex.trim())
+            .map_err(|_| "server_pk_hex must be valid hex".to_string())?;
+        let pk_arr: [u8; 32] = pk_bytes
+            .try_into()
+            .map_err(|_| "server_pk_hex must be 32 bytes (64 hex chars)".to_string())?;
+        let expected_fp = format_server_fingerprint_sha256(&pk_arr);
+        if !self
+            .server_fp_sha256
+            .trim()
+            .eq_ignore_ascii_case(&expected_fp)
+        {
+            return Err(
+                "descriptor server_fp_sha256 does not match SHA-256 of server_pk_hex".to_string(),
+            );
+        }
+        let tok_bytes = hex::decode(self.enroll_token.trim())
+            .map_err(|_| "enroll_token must be valid hex".to_string())?;
+        if tok_bytes.len() != 32 {
+            return Err("enroll_token must be 32 bytes (64 hex chars)".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<String, String> {
+        self.validate()?;
+        let json = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        Ok(format!(
+            "{ENROLLMENT_DESCRIPTOR_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(json)
+        ))
+    }
+
+    pub fn decode(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let body = trimmed
+            .strip_prefix(ENROLLMENT_DESCRIPTOR_PREFIX)
+            .ok_or_else(|| format!("descriptor must start with {ENROLLMENT_DESCRIPTOR_PREFIX}"))?;
+        let bytes = URL_SAFE_NO_PAD
+            .decode(body)
+            .map_err(|e| format!("invalid base64url descriptor: {e}"))?;
+        let desc: Self =
+            serde_json::from_slice(&bytes).map_err(|e| format!("invalid descriptor JSON: {e}"))?;
+        desc.validate()?;
+        Ok(desc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enrollment_descriptor_roundtrip_and_tamper_rejection() {
+        let pk = [0x42u8; 32];
+        let token = hex::encode([0xABu8; 32]);
+        let pid = Uuid::new_v4();
+        let desc = EnrollmentDescriptor::new(
+            "https://192.168.10.50:8443".to_string(),
+            "192.168.10.50:7443".to_string(),
+            &pk,
+            token.clone(),
+            Some(pid),
+        )
+        .expect("valid descriptor");
+
+        let encoded = desc.encode().expect("encode");
+        assert!(encoded.starts_with(ENROLLMENT_DESCRIPTOR_PREFIX));
+        let decoded = EnrollmentDescriptor::decode(&encoded).expect("decode");
+        assert_eq!(decoded, desc);
+        assert_eq!(format_fingerprint_short(&desc.server_fp_sha256).len(), 23);
+
+        // Tampered fingerprint must fail validation
+        let mut bad = desc.clone();
+        bad.server_fp_sha256 = format!("SHA256:{}", "0".repeat(64));
+        assert!(bad.validate().is_err());
+        let bad_json = serde_json::to_vec(&bad).unwrap();
+        let bad_raw = format!(
+            "{ENROLLMENT_DESCRIPTOR_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(bad_json)
+        );
+        assert!(EnrollmentDescriptor::decode(&bad_raw).is_err());
+    }
 }

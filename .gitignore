@@ -24,6 +24,8 @@ venv/
 *.crt
 *.luks.hdr
 *.llbak
+*.llbg
+lanlock-anaconda-updates.img
 *.log
 .env*
 

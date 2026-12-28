@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<interface>
+  <requires lib="gtk+" version="3.24"/>
+  <requires lib="AnacondaWidgets" version="3.0"/>
+  <object class="AnacondaSpokeWindow" id="lanlockSpokeWindow">
+    <property name="window_name">LAN Lock Disk Encryption</property>
+    <child internal-child="main_box">
+      <object class="GtkBox" id="lanlockMainBox">
+        <property name="orientation">vertical</property>
+        <property name="spacing">12</property>
+        <child>
+          <object class="GtkLabel" id="statusBannerLabel">
+            <property name="label">Configure day-zero LAN Lock split-secret LUKS enrollment.</property>
+            <property name="xalign">0</property>
+          </object>
+        </child>
+        <child>
+          <object class="GtkCheckButton" id="enableLanLockCheck">
+            <property name="label">Enable LAN Lock automatic LUKS unlock on first boot</property>
+          </object>
+        </child>
+        <child>
+          <object class="GtkEntry" id="descriptorEntry">
+            <property name="placeholder_text">Paste LLDESC1:... Enrollment Descriptor (optional fast setup)</property>
+          </object>
+        </child>
+        <child>
+          <object class="GtkEntry" id="serverUrlEntry">
+            <property name="placeholder_text">LAN Lock Server Admin URL (https://192.168.10.50:8443)</property>
+          </object>
+        </child>
+        <child>
+          <object class="GtkEntry" id="serverFingerprintEntry">
+            <property name="placeholder_text">Pinned Server Fingerprint (SHA256:...)</property>
+          </object>
+        </child>
+        <child>
+          <object class="GtkEntry" id="enrollTokenEntry">
+            <property name="visibility">False</property>
+            <property name="placeholder_text">Enrollment Token (64-hex)</property>
+          </object>
+        </child>
+        <child>
+          <object class="GtkButton" id="testConnectivityButton">
+            <property name="label">Verify Fingerprint &amp; Fetch Beacons/Policies</property>
+          </object>
+        </child>
+        <child>
+          <object class="GtkEntry" id="breakglassDestEntry">
+            <property name="placeholder_text">Break-Glass Export Destination (USB path or https:// escrow URL)</property>
+          </object>
+        </child>
+        <child>
+          <object class="GtkCheckButton" id="confirmPrintableRecoveryCheck">
+            <property name="label">I have recorded the printed Break-Glass Emergency Recovery Sheet offline</property>
+          </object>
+        </child>
+      </object>
+    </child>
+  </object>
+</interface>

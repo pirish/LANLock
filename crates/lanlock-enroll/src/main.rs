@@ -8,6 +8,7 @@ use std::{
 
 use clap::{Parser, Subcommand, ValueEnum};
 use lanlock_core::{
+    appliance::EnrollmentDescriptor,
     collectors::{
         canary::LiveCanaryCollector,
         linux::{LinuxHardwareCollector, LinuxLanCollector},
@@ -22,14 +23,15 @@ use lanlock_enroll::{
         panic_arm, panic_clear, parse_panic_scope, reauthorize_client, update_duress_policy,
         verify_audit_export_file, DuressPolicyUpdateParams,
     },
-    breakglass::decrypt_envelope,
+    breakglass::{decrypt_envelope_auto, generate_breakglass_asymmetric_keypair},
     initramfs::DracutAdapter,
     registration::{
         OfflineBundleRegistrationClient, OnlineTokenRegistrationClient, RegistrationClient,
     },
     workflow::{
         enroll_client, export_breakglass, rotate_client, unenroll_client, verify_client,
-        EnrollBeaconInput, EnrollRequest, RotateRequest, UnenrollRequest, WorkflowError,
+        EnrollBeaconInput, EnrollEscrowConfig, EnrollRequest, RotateRequest, UnenrollRequest,
+        WorkflowError,
     },
 };
 use lanlock_proto::crypto::generate_ed25519_keypair;
@@ -132,13 +134,22 @@ enum Commands {
         #[arg(long, default_value = "lanlock-host")]
         display_name: String,
         #[arg(long)]
-        server_addr: SocketAddr,
+        server_addr: Option<SocketAddr>,
         #[arg(long)]
-        server_pk_hex: String,
+        server_pk_hex: Option<String>,
         #[arg(long)]
         server_admin_url: Option<String>,
         #[arg(long)]
         server_enroll_token: Option<String>,
+        /// Safe Linux FD (`/proc/self/fd/<fd>`) supplying transient LUKS passphrase (`FR-035`).
+        #[arg(long)]
+        luks_passphrase_fd: Option<u32>,
+        /// Safe Linux FD supplying 64-hex server enrollment token (`FR-035`).
+        #[arg(long)]
+        server_enroll_token_fd: Option<u32>,
+        /// Safe Linux FD supplying an `LLDESC1:...` Enrollment Descriptor (`FR-032`, `FR-035`).
+        #[arg(long)]
+        descriptor_fd: Option<u32>,
         #[arg(long)]
         policy_id: Option<Uuid>,
         /// Format: `ID=EXCHANGE_URL,ADMIN_URL,PK_HEX,TOKEN` (ADMIN_URL/TOKEN optional for --offline-bundle)
@@ -168,10 +179,28 @@ enum Commands {
         offline_bundle: Option<PathBuf>,
         #[arg(long)]
         breakglass_out: PathBuf,
+        /// Safe Linux FD supplying optional `LANLOCKBG1` break-glass archive passphrase (`FR-035`).
+        #[arg(long)]
+        breakglass_passphrase_fd: Option<u32>,
+        /// Optional `LLBGPK1:...` X25519 recipient public key for `LANLOCKBG2` sealing (`FR-036`).
+        #[arg(long)]
+        breakglass_pubkey: Option<String>,
+        /// Optional authenticated `https://` escrow upload endpoint (`FR-036`).
+        #[arg(long)]
+        breakglass_escrow_url: Option<String>,
+        /// Safe Linux FD supplying optional Bearer token for HTTPS escrow upload (`FR-035`).
+        #[arg(long)]
+        breakglass_escrow_token_fd: Option<u32>,
+        /// Optional custom PEM CA bundle for HTTPS escrow server verification.
+        #[arg(long)]
+        breakglass_escrow_ca_bundle: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         confirm_escrow: bool,
         #[arg(long, default_value_t = false)]
         skip_initramfs: bool,
+        /// Print machine-readable JSON enrollment summary for Anaconda GUI/TUI integration.
+        #[arg(long, default_value_t = false)]
+        json_summary: bool,
         #[arg(long, default_value = "/etc/lanlock/client.json")]
         config_out: PathBuf,
         #[arg(long, default_value = "/etc/dracut.conf.d/90-lanlock.conf")]
@@ -209,12 +238,25 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         use_existing_passphrase: bool,
     },
-    /// Decrypt an encrypted break-glass envelope back to a standard .tar.gz offline.
+    /// Generate an offline X25519 keypair (`LLBGPK1:` / `LLBGSK1:`) for `LANLOCKBG2` Kickstart sealing (`FR-036`).
+    BreakglassKeygen {
+        #[arg(long = "pub")]
+        pub_out: PathBuf,
+        #[arg(long = "priv")]
+        priv_out: PathBuf,
+    },
+    /// Decrypt an encrypted break-glass envelope (`LANLOCKBG1` or `LANLOCKBG2`) back to a standard .tar.gz offline.
     BreakglassDecrypt {
         #[arg(long = "in")]
         input: PathBuf,
         #[arg(long = "out")]
         output: PathBuf,
+        /// Safe Linux FD supplying passphrase for `LANLOCKBG1` decryption.
+        #[arg(long)]
+        passphrase_fd: Option<u32>,
+        /// Path to offline X25519 private key file (`LLBGSK1:...`) for `LANLOCKBG2` decryption.
+        #[arg(long)]
+        private_key: Option<PathBuf>,
     },
     /// Safely revoke the dedicated auto-unlock keyslot, dracut config, and remote registrations.
     Unenroll {
@@ -289,6 +331,24 @@ enum Commands {
         #[arg(long)]
         node_pk_hex: Option<String>,
     },
+}
+
+fn read_secret_from_fd(fd: u32) -> Result<Zeroizing<Vec<u8>>, String> {
+    let path = format!("/proc/self/fd/{fd}");
+    let mut raw = Zeroizing::new(
+        std::fs::read(&path).map_err(|e| format!("failed reading secret from fd {fd}: {e}"))?,
+    );
+    while matches!(raw.last(), Some(b'\n' | b'\r')) {
+        raw.pop();
+    }
+    Ok(raw)
+}
+
+fn read_secret_string_from_fd(fd: u32) -> Result<Zeroizing<String>, String> {
+    let bytes = read_secret_from_fd(fd)?;
+    let s = String::from_utf8(bytes.to_vec())
+        .map_err(|e| format!("fd {fd} contained non-UTF8 secret: {e}"))?;
+    Ok(Zeroizing::new(s))
 }
 
 fn read_passphrase_from_env_or_prompt(
@@ -385,6 +445,9 @@ async fn main() -> ExitCode {
             server_pk_hex,
             server_admin_url,
             server_enroll_token,
+            luks_passphrase_fd,
+            server_enroll_token_fd,
+            descriptor_fd,
             policy_id,
             beacons,
             beacon_threshold,
@@ -399,11 +462,87 @@ async fn main() -> ExitCode {
             use_existing_passphrase,
             offline_bundle,
             breakglass_out,
+            breakglass_passphrase_fd,
+            breakglass_pubkey,
+            breakglass_escrow_url,
+            breakglass_escrow_token_fd,
+            breakglass_escrow_ca_bundle,
             confirm_escrow,
             skip_initramfs,
+            json_summary,
             config_out,
             dracut_conf_out,
         } => {
+            if breakglass_passphrase_fd.is_some() && breakglass_pubkey.is_some() {
+                eprintln!(
+                    "lanlock enroll: --breakglass-passphrase-fd and --breakglass-pubkey are mutually exclusive"
+                );
+                return ExitCode::from(2);
+            }
+
+            let parsed_desc = match descriptor_fd {
+                Some(fd) => {
+                    let raw = match read_secret_string_from_fd(fd) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("lanlock enroll: {e}");
+                            return ExitCode::from(2);
+                        }
+                    };
+                    match EnrollmentDescriptor::decode(&raw) {
+                        Ok(d) => Some(d),
+                        Err(e) => {
+                            eprintln!("lanlock enroll: invalid descriptor: {e}");
+                            return ExitCode::from(2);
+                        }
+                    }
+                }
+                None => None,
+            };
+
+            let resolved_server_addr = match server_addr.or_else(|| {
+                parsed_desc
+                    .as_ref()
+                    .and_then(|d| d.server_unlock_addr.parse::<SocketAddr>().ok())
+            }) {
+                Some(a) => a,
+                None => {
+                    eprintln!("lanlock enroll: --server-addr or valid --descriptor-fd is required");
+                    return ExitCode::from(2);
+                }
+            };
+            let resolved_server_pk_hex = match server_pk_hex
+                .or_else(|| parsed_desc.as_ref().map(|d| d.server_pk_hex.clone()))
+            {
+                Some(pk) => pk,
+                None => {
+                    eprintln!(
+                        "lanlock enroll: --server-pk-hex or valid --descriptor-fd is required"
+                    );
+                    return ExitCode::from(2);
+                }
+            };
+            let resolved_server_admin_url = server_admin_url
+                .or_else(|| parsed_desc.as_ref().map(|d| d.server_admin_url.clone()));
+            let resolved_policy_id =
+                policy_id.or_else(|| parsed_desc.as_ref().and_then(|d| d.policy_id));
+
+            let resolved_enroll_token = if let Some(fd) = server_enroll_token_fd {
+                match read_secret_string_from_fd(fd) {
+                    Ok(t) => Some(t),
+                    Err(e) => {
+                        eprintln!("lanlock enroll: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            } else if let Some(t) = server_enroll_token {
+                Some(Zeroizing::new(t))
+            } else {
+                parsed_desc
+                    .as_ref()
+                    .map(|d| Zeroizing::new(d.enroll_token.clone()))
+            };
+
             let parsed_beacons = match beacons
                 .iter()
                 .map(|s| parse_beacon_arg(s))
@@ -415,15 +554,58 @@ async fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let admin_pass = match read_passphrase_from_env_or_prompt(
-                "LANLOCK_ADMIN_PASSPHRASE",
-                "Enter existing LUKS administrator passphrase: ",
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("lanlock enroll: {e}");
-                    return ExitCode::from(2);
+            let admin_pass = if let Some(fd) = luks_passphrase_fd {
+                match read_secret_from_fd(fd) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("lanlock enroll: {e}");
+                        return ExitCode::from(2);
+                    }
                 }
+            } else {
+                match read_passphrase_from_env_or_prompt(
+                    "LANLOCK_ADMIN_PASSPHRASE",
+                    "Enter existing LUKS administrator passphrase: ",
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("lanlock enroll: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            };
+
+            let bg_passphrase = match breakglass_passphrase_fd {
+                Some(fd) => match read_secret_from_fd(fd) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        eprintln!("lanlock enroll: {e}");
+                        return ExitCode::from(2);
+                    }
+                },
+                None => None,
+            };
+
+            let escrow_cfg = match breakglass_escrow_url {
+                Some(url) => {
+                    let bearer = match breakglass_escrow_token_fd {
+                        Some(fd) => match read_secret_string_from_fd(fd) {
+                            Ok(t) => Some(t),
+                            Err(e) => {
+                                eprintln!("lanlock enroll: {e}");
+                                return ExitCode::from(2);
+                            }
+                        },
+                        None => None,
+                    };
+                    Some(EnrollEscrowConfig {
+                        endpoint_url: url,
+                        bearer_token: bearer,
+                        ca_bundle_pem_path: breakglass_escrow_ca_bundle,
+                        allow_insecure_loopback_http: false,
+                    })
+                }
+                None => None,
             };
 
             let key_dir = config_out
@@ -435,11 +617,11 @@ async fn main() -> ExitCode {
                 display_name,
                 devices,
                 existing_admin_passphrase: admin_pass,
-                server_addr,
-                server_pk_hex,
-                server_admin_url,
-                server_enroll_token: server_enroll_token.map(Zeroizing::new),
-                policy_id,
+                server_addr: resolved_server_addr,
+                server_pk_hex: resolved_server_pk_hex,
+                server_admin_url: resolved_server_admin_url,
+                server_enroll_token: resolved_enroll_token,
+                policy_id: resolved_policy_id,
                 beacons: parsed_beacons,
                 beacon_threshold_m: beacon_threshold,
                 canaries: Vec::new(),
@@ -460,7 +642,9 @@ async fn main() -> ExitCode {
                 retry_budget_secs,
                 use_existing_passphrase_for_breakglass: use_existing_passphrase,
                 breakglass_out: breakglass_out.clone(),
-                breakglass_encrypt_passphrase: None,
+                breakglass_encrypt_passphrase: bg_passphrase,
+                breakglass_pubkey,
+                breakglass_escrow: escrow_cfg,
                 confirm_escrow,
                 identity_key_dir: key_dir,
             };
@@ -504,15 +688,31 @@ async fn main() -> ExitCode {
 
             match res {
                 Ok(out) => {
-                    for w in out.warnings {
+                    for w in &out.warnings {
                         eprintln!("WARN: {w}");
                     }
-                    println!(
-                        "Enrolled client {} (epoch {}, fingerprint {})",
-                        out.bundle.client_id,
-                        out.bundle.share_epoch,
-                        out.breakglass_manifest.recovery_fingerprint
-                    );
+                    if json_summary {
+                        let summary = serde_json::json!({
+                            "client_id": out.bundle.client_id,
+                            "share_epoch": out.bundle.share_epoch,
+                            "recovery_fingerprint": out.breakglass_manifest.recovery_fingerprint,
+                            "enrolled_volumes": out.breakglass_manifest.volumes.iter().map(|v| v.volume_uuid.clone()).collect::<Vec<_>>(),
+                            "recovery_key": out.recovery_key.as_deref().map(String::as_str),
+                            "escrow_receipt": out.escrow_receipt,
+                            "warnings": out.warnings,
+                        });
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&summary).unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "Enrolled client {} (epoch {}, fingerprint {})",
+                            out.bundle.client_id,
+                            out.bundle.share_epoch,
+                            out.breakglass_manifest.recovery_fingerprint
+                        );
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -664,17 +864,41 @@ async fn main() -> ExitCode {
                 }
             }
         }
-        Commands::BreakglassDecrypt { input, output } => {
-            let pass = match read_passphrase_from_env_or_prompt(
-                "LANLOCK_BREAKGLASS_PASSPHRASE",
-                "Enter break-glass archive passphrase: ",
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("lanlock breakglass-decrypt: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
+        Commands::BreakglassKeygen { pub_out, priv_out } => {
+            let (pub_str, priv_str) = generate_breakglass_asymmetric_keypair();
+            if let Some(p) = pub_out.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            if let Some(p) = priv_out.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            if let Err(e) = std::fs::write(&pub_out, format!("{pub_str}\n")) {
+                eprintln!("lanlock breakglass-keygen: failed writing public key: {e}");
+                return ExitCode::FAILURE;
+            }
+            if let Err(e) = std::fs::write(&priv_out, format!("{}\n", priv_str.as_str())) {
+                eprintln!("lanlock breakglass-keygen: failed writing private key: {e}");
+                return ExitCode::FAILURE;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&priv_out, std::fs::Permissions::from_mode(0o600));
+            }
+            println!(
+                "Generated LANLOCKBG2 X25519 keypair:\n  Public (safe for Kickstart): {} ({})\n  Private (store offline 0600): {}",
+                pub_str,
+                pub_out.display(),
+                priv_out.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Commands::BreakglassDecrypt {
+            input,
+            output,
+            passphrase_fd,
+            private_key,
+        } => {
             let raw = match std::fs::read(&input) {
                 Ok(r) => r,
                 Err(e) => {
@@ -682,7 +906,43 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match decrypt_envelope(&raw, &pass) {
+            let priv_str = match private_key {
+                Some(p) => match std::fs::read_to_string(&p) {
+                    Ok(s) => Some(Zeroizing::new(s)),
+                    Err(e) => {
+                        eprintln!("lanlock breakglass-decrypt: failed reading private key: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let pass_opt = if priv_str.is_some() {
+                None
+            } else if let Some(fd) = passphrase_fd {
+                match read_secret_from_fd(fd) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        eprintln!("lanlock breakglass-decrypt: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                match read_passphrase_from_env_or_prompt(
+                    "LANLOCK_BREAKGLASS_PASSPHRASE",
+                    "Enter break-glass archive passphrase: ",
+                ) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        eprintln!("lanlock breakglass-decrypt: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            };
+            match decrypt_envelope_auto(
+                &raw,
+                pass_opt.as_deref().map(Vec::as_slice),
+                priv_str.as_deref().map(String::as_str),
+            ) {
                 Ok(pt) => {
                     if let Err(e) = std::fs::write(&output, pt.as_slice()) {
                         eprintln!("lanlock breakglass-decrypt: {e}");

@@ -151,6 +151,8 @@ async fn test_guided_online_enroll_token_single_use_and_offline_breakglass_unloc
         use_existing_passphrase_for_breakglass: false,
         breakglass_out: bg_out.clone(),
         breakglass_encrypt_passphrase: None,
+        breakglass_pubkey: None,
+        breakglass_escrow: None,
         confirm_escrow: false,
         identity_key_dir: tmp.path().join("etc/lanlock"),
     };
@@ -295,6 +297,8 @@ async fn test_unconfirmed_breakglass_full_keyslots_dracut_rollback_and_offline_b
         use_existing_passphrase_for_breakglass: use_existing_bg,
         breakglass_out: tmp.path().join(bg_file),
         breakglass_encrypt_passphrase: None,
+        breakglass_pubkey: None,
+        breakglass_escrow: None,
         confirm_escrow,
         identity_key_dir: tmp.path().join("etc/lanlock"),
     };

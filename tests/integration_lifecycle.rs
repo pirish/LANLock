@@ -122,6 +122,8 @@ async fn test_day2_verify_rotate_breakglass_export_and_unenroll_last_slot_guard(
         use_existing_passphrase_for_breakglass: false,
         breakglass_out: tmp.path().join("bg1.tar.gz"),
         breakglass_encrypt_passphrase: None,
+        breakglass_pubkey: None,
+        breakglass_escrow: None,
         confirm_escrow: true,
         identity_key_dir: tmp.path().join("etc/lanlock"),
     };

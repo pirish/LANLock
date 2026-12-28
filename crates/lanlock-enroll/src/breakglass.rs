@@ -17,10 +17,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::Zeroizing;
 
 const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const ENC_ENVELOPE_MAGIC: &[u8; 10] = b"LANLOCKBG1";
+const ASYM_ENVELOPE_MAGIC: &[u8; 10] = b"LANLOCKBG2";
+const ASYM_HKDF_INFO: &[u8] = b"lanlock-breakglass-v2-x25519-key";
+pub const BREAKGLASS_PUBKEY_PREFIX: &str = "LLBGPK1:";
+pub const BREAKGLASS_PRIVKEY_PREFIX: &str = "LLBGSK1:";
 
 #[derive(Debug, Error)]
 pub enum BreakGlassError {
@@ -28,8 +33,10 @@ pub enum BreakGlassError {
     Luks(#[from] lanlock_core::luks::LuksError),
     #[error("break-glass verification failed: {0}")]
     VerificationFailed(String),
-    #[error("break-glass decryption failed (bad passphrase or corrupted envelope)")]
+    #[error("break-glass decryption failed (bad passphrase/key or corrupted envelope)")]
     DecryptionFailed,
+    #[error("invalid asymmetric break-glass key: {0}")]
+    InvalidAsymmetricKey(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
@@ -367,21 +374,301 @@ pub fn decrypt_envelope(
     Ok(Zeroizing::new(pt))
 }
 
-/// Extract and verify a break-glass recovery package offline against `luks` (`FR-013`, `SC-006`).
-pub fn verify_breakglass_package(
+/// Detect whether raw bytes are an encrypted `LANLOCKBG1` or `LANLOCKBG2` envelope.
+pub fn detect_envelope_format(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(ENC_ENVELOPE_MAGIC) {
+        Some("LANLOCKBG1")
+    } else if bytes.starts_with(ASYM_ENVELOPE_MAGIC) {
+        Some("LANLOCKBG2")
+    } else {
+        None
+    }
+}
+
+/// Generate an offline X25519 recipient keypair (`LLBGPK1:...`, `LLBGSK1:...`) for `LANLOCKBG2` sealing (`FR-036`).
+pub fn generate_breakglass_asymmetric_keypair() -> (String, Zeroizing<String>) {
+    let secret = X25519StaticSecret::random_from_rng(OsRng);
+    let public = X25519PublicKey::from(&secret);
+    let pub_str = format!(
+        "{BREAKGLASS_PUBKEY_PREFIX}{}",
+        hex::encode(public.as_bytes())
+    );
+    let priv_bytes = Zeroizing::new(secret.to_bytes());
+    let priv_str = Zeroizing::new(format!(
+        "{BREAKGLASS_PRIVKEY_PREFIX}{}",
+        hex::encode(priv_bytes.as_ref())
+    ));
+    (pub_str, priv_str)
+}
+
+pub fn parse_breakglass_pubkey(raw: &str) -> Result<[u8; 32], BreakGlassError> {
+    let body = raw
+        .trim()
+        .strip_prefix(BREAKGLASS_PUBKEY_PREFIX)
+        .ok_or_else(|| {
+            BreakGlassError::InvalidAsymmetricKey(format!(
+                "public key must start with {BREAKGLASS_PUBKEY_PREFIX}"
+            ))
+        })?;
+    let bytes = hex::decode(body.trim())
+        .map_err(|_| BreakGlassError::InvalidAsymmetricKey("invalid hex in public key".into()))?;
+    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+        BreakGlassError::InvalidAsymmetricKey("public key must be 32 bytes (64 hex)".into())
+    })?;
+    if arr == [0u8; 32] {
+        return Err(BreakGlassError::InvalidAsymmetricKey(
+            "public key cannot be all-zero".into(),
+        ));
+    }
+    Ok(arr)
+}
+
+pub fn parse_breakglass_privkey(raw: &str) -> Result<Zeroizing<[u8; 32]>, BreakGlassError> {
+    let body = raw
+        .trim()
+        .strip_prefix(BREAKGLASS_PRIVKEY_PREFIX)
+        .ok_or_else(|| {
+            BreakGlassError::InvalidAsymmetricKey(format!(
+                "private key must start with {BREAKGLASS_PRIVKEY_PREFIX}"
+            ))
+        })?;
+    let bytes =
+        Zeroizing::new(hex::decode(body.trim()).map_err(|_| {
+            BreakGlassError::InvalidAsymmetricKey("invalid hex in private key".into())
+        })?);
+    let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+        BreakGlassError::InvalidAsymmetricKey("private key must be 32 bytes (64 hex)".into())
+    })?;
+    if arr == [0u8; 32] {
+        return Err(BreakGlassError::InvalidAsymmetricKey(
+            "private key cannot be all-zero".into(),
+        ));
+    }
+    Ok(Zeroizing::new(arr))
+}
+
+/// Seal a break-glass tar.gz archive asymmetrically using ephemeral-static X25519 + HKDF-SHA256
+/// + ChaCha20-Poly1305 (`LANLOCKBG2`, `FR-036`).
+pub fn encrypt_envelope_asymmetric(
+    plaintext: &[u8],
+    recipient_pubkey_str: &str,
+) -> Result<Vec<u8>, BreakGlassError> {
+    let recipient_bytes = parse_breakglass_pubkey(recipient_pubkey_str)?;
+    let recipient_pk = X25519PublicKey::from(recipient_bytes);
+    let ephemeral_sk = X25519StaticSecret::random_from_rng(OsRng);
+    let ephemeral_pk = X25519PublicKey::from(&ephemeral_sk);
+
+    let shared = Zeroizing::new(ephemeral_sk.diffie_hellman(&recipient_pk).to_bytes());
+    if *shared == [0u8; 32] {
+        return Err(BreakGlassError::InvalidAsymmetricKey(
+            "degenerate X25519 shared secret".into(),
+        ));
+    }
+
+    let mut salt = [0u8; 64];
+    salt[..32].copy_from_slice(ephemeral_pk.as_bytes());
+    salt[32..].copy_from_slice(&recipient_bytes);
+
+    let hk = Hkdf::<Sha256>::new(Some(&salt), shared.as_ref());
+    let mut aead_key = Zeroizing::new([0u8; 32]);
+    hk.expand(ASYM_HKDF_INFO, aead_key.as_mut())
+        .expect("HKDF expand 32 bytes");
+
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+
+    let mut aad = [0u8; 74];
+    aad[..10].copy_from_slice(ASYM_ENVELOPE_MAGIC);
+    aad[10..42].copy_from_slice(ephemeral_pk.as_bytes());
+    aad[42..74].copy_from_slice(&recipient_bytes);
+
+    let cipher = ChaCha20Poly1305::new(aead_key.as_ref().into());
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| BreakGlassError::DecryptionFailed)?;
+
+    let mut out = Vec::with_capacity(ASYM_ENVELOPE_MAGIC.len() + 32 + 12 + ct.len());
+    out.extend_from_slice(ASYM_ENVELOPE_MAGIC);
+    out.extend_from_slice(ephemeral_pk.as_bytes());
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Decrypt an asymmetrically sealed `LANLOCKBG2` envelope using the offline X25519 private key (`LLBGSK1:...`).
+pub fn decrypt_envelope_asymmetric(
+    envelope: &[u8],
+    recipient_privkey_str: &str,
+) -> Result<Zeroizing<Vec<u8>>, BreakGlassError> {
+    let header_len = ASYM_ENVELOPE_MAGIC.len() + 32 + 12;
+    if envelope.len() <= header_len + 16
+        || &envelope[..ASYM_ENVELOPE_MAGIC.len()] != ASYM_ENVELOPE_MAGIC
+    {
+        return Err(BreakGlassError::DecryptionFailed);
+    }
+    let priv_bytes = parse_breakglass_privkey(recipient_privkey_str)?;
+    let recipient_sk = X25519StaticSecret::from(*priv_bytes);
+    let recipient_pk = X25519PublicKey::from(&recipient_sk);
+
+    let mut eph_bytes = [0u8; 32];
+    eph_bytes.copy_from_slice(&envelope[10..42]);
+    let ephemeral_pk = X25519PublicKey::from(eph_bytes);
+
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes.copy_from_slice(&envelope[42..54]);
+    let ct = &envelope[54..];
+
+    let shared = Zeroizing::new(recipient_sk.diffie_hellman(&ephemeral_pk).to_bytes());
+    if *shared == [0u8; 32] {
+        return Err(BreakGlassError::DecryptionFailed);
+    }
+
+    let mut salt = [0u8; 64];
+    salt[..32].copy_from_slice(&eph_bytes);
+    salt[32..].copy_from_slice(recipient_pk.as_bytes());
+
+    let hk = Hkdf::<Sha256>::new(Some(&salt), shared.as_ref());
+    let mut aead_key = Zeroizing::new([0u8; 32]);
+    hk.expand(ASYM_HKDF_INFO, aead_key.as_mut())
+        .expect("HKDF expand 32 bytes");
+
+    let mut aad = [0u8; 74];
+    aad[..10].copy_from_slice(ASYM_ENVELOPE_MAGIC);
+    aad[10..42].copy_from_slice(&eph_bytes);
+    aad[42..74].copy_from_slice(recipient_pk.as_bytes());
+
+    let cipher = ChaCha20Poly1305::new(aead_key.as_ref().into());
+    let pt = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload { msg: ct, aad: &aad },
+        )
+        .map_err(|_| BreakGlassError::DecryptionFailed)?;
+    Ok(Zeroizing::new(pt))
+}
+
+/// Auto-detect `LANLOCKBG1` (passphrase) vs `LANLOCKBG2` (X25519 private key) and decrypt.
+pub fn decrypt_envelope_auto(
+    envelope: &[u8],
+    passphrase: Option<&[u8]>,
+    private_key_str: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>, BreakGlassError> {
+    if envelope.starts_with(ENC_ENVELOPE_MAGIC) {
+        let pass = passphrase.ok_or(BreakGlassError::DecryptionFailed)?;
+        decrypt_envelope(envelope, pass)
+    } else if envelope.starts_with(ASYM_ENVELOPE_MAGIC) {
+        let sk = private_key_str.ok_or(BreakGlassError::DecryptionFailed)?;
+        decrypt_envelope_asymmetric(envelope, sk)
+    } else {
+        Err(BreakGlassError::DecryptionFailed)
+    }
+}
+
+/// Seal and write a break-glass recovery package with either symmetric passphrase (`LANLOCKBG1`),
+/// asymmetric X25519 public key (`LANLOCKBG2`), or unencrypted tar.gz (local offline media).
+/// Performs full pre-seal offline verification against `luks` before writing the sealed output!
+#[allow(clippy::too_many_arguments)]
+pub fn create_breakglass_package_with_pubkey(
+    client_id: Uuid,
+    hostname: &str,
+    bindings: &[LuksKeyslotBinding],
+    key_mode: BreakGlassKeyMode,
+    recovery_key: Option<&str>,
+    encrypt_passphrase: Option<&[u8]>,
+    recipient_pubkey: Option<&str>,
+    luks: &dyn LuksBackend,
+    dest_path: &Path,
+) -> Result<BreakGlassResult, BreakGlassError> {
+    if recipient_pubkey.is_none() {
+        return create_breakglass_package(
+            client_id,
+            hostname,
+            bindings,
+            key_mode,
+            recovery_key,
+            encrypt_passphrase,
+            luks,
+            dest_path,
+        );
+    }
+    let pubkey = recipient_pubkey.unwrap();
+    // Build & verify plaintext tar.gz in a secure temporary file before asymmetric sealing
+    let tmp_plain = std::env::temp_dir().join(format!(
+        "lanlock-bg2-preseal-{}-{}.tar.gz",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    let res = (|| -> Result<BreakGlassResult, BreakGlassError> {
+        let plain_res = create_breakglass_package(
+            client_id,
+            hostname,
+            bindings,
+            key_mode,
+            recovery_key,
+            None,
+            luks,
+            &tmp_plain,
+        )?;
+        // Pre-seal verification ensures manifest, headers, and LUKS recovery key are 100% valid
+        verify_breakglass_package(&tmp_plain, None, luks)?;
+        let tar_gz = Zeroizing::new(std::fs::read(&tmp_plain)?);
+        let sealed = encrypt_envelope_asymmetric(&tar_gz, pubkey)?;
+        if let Some(parent) = dest_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(dest_path, &sealed)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dest_path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(BreakGlassResult {
+            manifest: plain_res.manifest,
+            archive_encrypted: true,
+        })
+    })();
+    let _ = std::fs::remove_file(&tmp_plain);
+    res
+}
+
+/// Post-seal structural check for `LANLOCKBG2` envelopes (when only the recipient public key is available).
+pub fn verify_asymmetric_envelope_structure(archive_path: &Path) -> Result<(), BreakGlassError> {
+    let raw = std::fs::read(archive_path)?;
+    if !raw.starts_with(ASYM_ENVELOPE_MAGIC) || raw.len() <= 10 + 32 + 12 + 16 {
+        return Err(BreakGlassError::VerificationFailed(
+            "invalid or truncated LANLOCKBG2 envelope".to_string(),
+        ));
+    }
+    if raw[10..42] == [0u8; 32] {
+        return Err(BreakGlassError::VerificationFailed(
+            "LANLOCKBG2 envelope contains degenerate zero ephemeral public key".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Verify an encrypted `LANLOCKBG2` archive offline using the operator's `LLBGSK1:...` private key.
+pub fn verify_breakglass_package_with_privkey(
     archive_path: &Path,
-    decrypt_passphrase: Option<&[u8]>,
+    private_key_str: &str,
     luks: &dyn LuksBackend,
 ) -> Result<BreakGlassManifest, BreakGlassError> {
     let raw = std::fs::read(archive_path)?;
-    let tar_gz = if raw.starts_with(ENC_ENVELOPE_MAGIC) {
-        let pass = decrypt_passphrase.ok_or(BreakGlassError::DecryptionFailed)?;
-        decrypt_envelope(&raw, pass)?
-    } else {
-        Zeroizing::new(raw)
-    };
+    let tar_gz = decrypt_envelope_asymmetric(&raw, private_key_str)?;
+    verify_tar_gz_bytes(&tar_gz, luks)
+}
 
-    let gz = GzDecoder::new(Cursor::new(tar_gz.as_slice()));
+fn verify_tar_gz_bytes(
+    tar_gz: &[u8],
+    luks: &dyn LuksBackend,
+) -> Result<BreakGlassManifest, BreakGlassError> {
+    let gz = GzDecoder::new(Cursor::new(tar_gz));
     let mut archive = tar::Archive::new(gz);
 
     let mut manifest: Option<BreakGlassManifest> = None;
@@ -417,7 +704,6 @@ pub fn verify_breakglass_package(
         ));
     }
 
-    // Verify every volume's header backup SHA-256 checksum
     for vol in &manifest.volumes {
         let hdr = headers.get(&vol.header_backup_file).ok_or_else(|| {
             BreakGlassError::VerificationFailed(format!(
@@ -433,7 +719,6 @@ pub fn verify_breakglass_package(
         }
     }
 
-    // When DedicatedRandomKey mode, extract the recovery key and verify it unlocks EVERY volume!
     if manifest.key_mode == BreakGlassKeyMode::DedicatedRandomKey {
         let txt = recovery_key_txt.ok_or_else(|| {
             BreakGlassError::VerificationFailed("missing recovery-key.txt".to_string())
@@ -461,6 +746,22 @@ pub fn verify_breakglass_package(
     }
 
     Ok(manifest)
+}
+
+/// Extract and verify a break-glass recovery package offline against `luks` (`FR-013`, `SC-006`).
+pub fn verify_breakglass_package(
+    archive_path: &Path,
+    decrypt_passphrase: Option<&[u8]>,
+    luks: &dyn LuksBackend,
+) -> Result<BreakGlassManifest, BreakGlassError> {
+    let raw = std::fs::read(archive_path)?;
+    let tar_gz = if raw.starts_with(ENC_ENVELOPE_MAGIC) {
+        let pass = decrypt_passphrase.ok_or(BreakGlassError::DecryptionFailed)?;
+        decrypt_envelope(&raw, pass)?
+    } else {
+        Zeroizing::new(raw)
+    };
+    verify_tar_gz_bytes(&tar_gz, luks)
 }
 
 #[cfg(test)]
@@ -535,6 +836,34 @@ mod tests {
         assert!(res_enc.archive_encrypted);
         assert!(verify_breakglass_package(&enc_path, Some(b"wrong"), &luks).is_err());
         verify_breakglass_package(&enc_path, Some(b"vault-passphrase"), &luks).unwrap();
+
+        // Asymmetric LANLOCKBG2 roundtrip + wrong private key & tamper rejection
+        let (pub_k, priv_k) = generate_breakglass_asymmetric_keypair();
+        let (_pub_other, priv_other) = generate_breakglass_asymmetric_keypair();
+        let bg2_path = dir.join("bg2.llbg");
+        let res_bg2 = create_breakglass_package_with_pubkey(
+            Uuid::new_v4(),
+            "host01",
+            &bindings,
+            BreakGlassKeyMode::DedicatedRandomKey,
+            Some(&rec_key),
+            None,
+            Some(&pub_k),
+            &luks,
+            &bg2_path,
+        )
+        .unwrap();
+        assert!(res_bg2.archive_encrypted);
+        verify_asymmetric_envelope_structure(&bg2_path).unwrap();
+        let raw_bg2 = std::fs::read(&bg2_path).unwrap();
+        assert_eq!(detect_envelope_format(&raw_bg2), Some("LANLOCKBG2"));
+        assert!(verify_breakglass_package_with_privkey(&bg2_path, &priv_other, &luks).is_err());
+        let verified_bg2 =
+            verify_breakglass_package_with_privkey(&bg2_path, &priv_k, &luks).unwrap();
+        assert_eq!(
+            verified_bg2.recovery_fingerprint,
+            res_bg2.manifest.recovery_fingerprint
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

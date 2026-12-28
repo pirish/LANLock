@@ -4,6 +4,7 @@ Operational guides, architecture references, and runbooks for **LAN Lock** — u
 
 ## Guides
 
+- **[RHEL Anaconda Installer Plugin (Day-Zero Enrollment)](./anaconda-installer-plugin.md)**: Bootable `updates.img` and RPM packaging, interactive GUI/TUI day-zero walkthrough, `LLDESC1:` Enrollment Descriptors, complete Kickstart `%addon org_lanlock_enrollment` reference, bounded multi-use tokens, `LANLOCKBG2` asymmetric HTTPS escrow & offline recovery, token scrubbing verification, and install-failure recovery.
 - **[LAN Lock Server Appliance (Pi Zero), Management Web UI & Encrypted Backup Guide](./server-appliance-and-webui.md)**: Pi Zero installation, hardened systemd setup, `init` vs. `--allow-web-init`, HTTPS Web UI & optional TOTP 2FA, local `reset-admin` recovery, SD-card checkpointed audit retention, and `< 5 minute` encrypted `.llbak` hardware migration.
 - **[Tiered Foreign-Network Policy, Active Lockdown & Duress Handling](./tiered-policy-and-duress.md)**: Complete guide to the four-tier verdict engine (`ALLOW`, `SOFT_FAIL`, `LOCKOUT`, `DURESS`), Confirmed Hostile Rules, opt-in destructive duress safeguards, `< 2 minute` panic arm/clear/re-authorize runbook, M-of-N beacon quorum behavior, post-duress host actions, and offline tamper-evident audit chain verification.
 
@@ -13,3 +14,18 @@ Operational guides, architecture references, and runbooks for **LAN Lock** — u
 - [Feature 002 — RHEL Dracut Early-Boot Client, Enrollment CLI & Break-Glass Recovery Package](../specs/002-rhel-dracut-client-enrollment/spec.md)
 - [Feature 003 — Tiered Foreign-Network Policy, Active Lockdown & Duress Handling](../specs/003-tiered-policy-duress-lockdown/spec.md)
 - [Feature 004 — LAN Lock Server Appliance (Pi Zero), Management Web UI & Encrypted Backup/Export](../specs/004-server-appliance-webui-backup/spec.md)
+- [Feature 005 — RHEL Anaconda Installer Plugin for Day-Zero Enrollment](../specs/005-rhel-anaconda-installer-plugin/spec.md)
+
+## Development & Pre-Commit Checks
+
+Install and run the repository pre-commit hooks (Rust `rustfmt` + `clippy -D warnings`, Python `ruff` lint/security/format, Shell `shellcheck` + `bash -n`, TOML/YAML/JSON/XML validation, and private-key leak detection):
+
+```bash
+pre-commit install
+pre-commit run --all-files
+```
+
+## CI/CD & Automatic Semantic Releases (GitHub Actions)
+
+- **[CI Workflow](../.github/workflows/ci.yml)**: Runs on every push and pull request — Rust `fmt`/`clippy`/`cargo test --workspace`, Python `ruff` + `anaconda/tests`, `shellcheck`/`bash -n`, XML/TOML validation, and Anaconda `updates.img` build check.
+- **[Release Workflow](../.github/workflows/release.yml)**: Runs on merge/push to `main` (and manual `workflow_dispatch`). After passing CI, [.github/scripts/calc-semver.py](../.github/scripts/calc-semver.py) computes the next semantic version from Conventional Commits (`!:` / `BREAKING CHANGE:` → major, `feat` → minor, `fix`/`perf`/`refactor` → patch; skips non-releasable `docs`/`chore`/`ci` commits unless forced), builds `linux-x86_64`, `linux-aarch64` (Pi Zero 2 W / ARM64 RHEL), `linux-armv6-pizero` (Pi Zero / Zero W server), and Anaconda `updates.img` overlays, generates `SHA256SUMS.txt`, pushes the annotated `vX.Y.Z` tag, and publishes a GitHub Release.

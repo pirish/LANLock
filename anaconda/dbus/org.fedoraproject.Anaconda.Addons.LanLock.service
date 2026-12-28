@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.fedoraproject.Anaconda.Addons.LanLock
+Exec=/usr/libexec/anaconda/start-module org_lanlock_enrollment.service.lanlock_service

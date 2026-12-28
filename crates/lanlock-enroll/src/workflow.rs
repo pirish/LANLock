@@ -29,9 +29,11 @@ use zeroize::Zeroizing;
 
 use crate::{
     breakglass::{
-        create_breakglass_package, generate_crockford_recovery_key, verify_breakglass_package,
-        BreakGlassKeyMode, BreakGlassManifest,
+        create_breakglass_package, create_breakglass_package_with_pubkey,
+        generate_crockford_recovery_key, verify_asymmetric_envelope_structure,
+        verify_breakglass_package, BreakGlassKeyMode, BreakGlassManifest,
     },
+    escrow::{escrow_upload_https, EscrowError, EscrowUploadOptions, EscrowUploadReceipt},
     initramfs::InitramfsAdapter,
     registration::{
         BeaconEnrollPayload, BeaconRelayDescriptor, BeaconRotatePayload, RegistrationClient,
@@ -59,6 +61,8 @@ pub enum WorkflowError {
     KeyProtect(#[from] lanlock_core::keyprotect::KeyProtectError),
     #[error("break-glass error: {0}")]
     BreakGlass(#[from] crate::breakglass::BreakGlassError),
+    #[error("break-glass escrow upload error: {0}")]
+    Escrow(#[from] EscrowError),
     #[error("registration error: {0}")]
     Registration(#[from] crate::registration::RegistrationError),
     #[error("initramfs error: {0}")]
@@ -74,6 +78,14 @@ pub struct EnrollBeaconInput {
     pub beacon_pk_hex: String,
     pub enroll_token: Option<Zeroizing<String>>,
     pub allowed_asns: Vec<u32>,
+}
+
+#[derive(Clone)]
+pub struct EnrollEscrowConfig {
+    pub endpoint_url: String,
+    pub bearer_token: Option<Zeroizing<String>>,
+    pub ca_bundle_pem_path: Option<PathBuf>,
+    pub allow_insecure_loopback_http: bool,
 }
 
 pub struct EnrollRequest {
@@ -95,6 +107,10 @@ pub struct EnrollRequest {
     pub use_existing_passphrase_for_breakglass: bool,
     pub breakglass_out: PathBuf,
     pub breakglass_encrypt_passphrase: Option<Zeroizing<Vec<u8>>>,
+    /// Optional `LLBGPK1:...` X25519 recipient public key for asymmetric `LANLOCKBG2` sealing (`FR-036`).
+    pub breakglass_pubkey: Option<String>,
+    /// Optional authenticated HTTPS escrow upload destination (`FR-036`).
+    pub breakglass_escrow: Option<EnrollEscrowConfig>,
     pub confirm_escrow: bool,
     pub identity_key_dir: PathBuf,
 }
@@ -102,6 +118,8 @@ pub struct EnrollRequest {
 pub struct EnrollOutcome {
     pub bundle: ClientConfigBundle,
     pub breakglass_manifest: BreakGlassManifest,
+    pub recovery_key: Option<Zeroizing<String>>,
+    pub escrow_receipt: Option<EscrowUploadReceipt>,
     pub warnings: Vec<String>,
 }
 
@@ -267,13 +285,13 @@ where
         });
     }
 
-    // 5. Generate & verify mandatory Break-Glass Emergency Recovery Package (`FR-012`, `FR-013`)
+    // 5. Generate & verify mandatory Break-Glass Emergency Recovery Package (`FR-012`, `FR-013`, `FR-036`)
     let key_mode = if req.use_existing_passphrase_for_breakglass {
         BreakGlassKeyMode::ExistingAdminPassphrase
     } else {
         BreakGlassKeyMode::DedicatedRandomKey
     };
-    let bg_res = match create_breakglass_package(
+    let bg_res = match create_breakglass_package_with_pubkey(
         client_id,
         &req.display_name,
         &bindings,
@@ -282,6 +300,7 @@ where
         req.breakglass_encrypt_passphrase
             .as_deref()
             .map(Vec::as_slice),
+        req.breakglass_pubkey.as_deref(),
         luks,
         &req.breakglass_out,
     ) {
@@ -292,20 +311,50 @@ where
         }
     };
 
-    if let Err(e) = verify_breakglass_package(
-        &req.breakglass_out,
-        req.breakglass_encrypt_passphrase
-            .as_deref()
-            .map(Vec::as_slice),
-        luks,
-    ) {
+    let verify_res = if req.breakglass_pubkey.is_some() {
+        verify_asymmetric_envelope_structure(&req.breakglass_out)
+    } else {
+        verify_breakglass_package(
+            &req.breakglass_out,
+            req.breakglass_encrypt_passphrase
+                .as_deref()
+                .map(Vec::as_slice),
+            luks,
+        )
+        .map(|_| ())
+    };
+    if let Err(e) = verify_res {
         rollback_slots(&added_slots);
         let _ = std::fs::remove_file(&req.breakglass_out);
         return Err(e.into());
     }
 
-    // Mandatory operator confirmation or explicit unattended escrow (`FR-013`)
-    let confirmed = req.confirm_escrow || confirm_breakglass(&bg_res.manifest.recovery_fingerprint);
+    // Optional authenticated HTTPS escrow upload before confirming (`FR-036`)
+    let escrow_receipt = if let Some(ref escrow) = req.breakglass_escrow {
+        let opts = EscrowUploadOptions {
+            endpoint_url: &escrow.endpoint_url,
+            client_id,
+            recovery_fingerprint: &bg_res.manifest.recovery_fingerprint,
+            bearer_token: escrow.bearer_token.as_deref().map(String::as_str),
+            ca_bundle_pem_path: escrow.ca_bundle_pem_path.as_deref(),
+            allow_insecure_loopback_http: escrow.allow_insecure_loopback_http,
+        };
+        match escrow_upload_https(&req.breakglass_out, &opts).await {
+            Ok(receipt) => Some(receipt),
+            Err(e) => {
+                rollback_slots(&added_slots);
+                let _ = std::fs::remove_file(&req.breakglass_out);
+                return Err(e.into());
+            }
+        }
+    } else {
+        None
+    };
+
+    // Mandatory operator confirmation or explicit unattended escrow (`FR-013`, `FR-036`)
+    let confirmed = req.confirm_escrow
+        || escrow_receipt.is_some()
+        || confirm_breakglass(&bg_res.manifest.recovery_fingerprint);
     if !confirmed {
         rollback_slots(&added_slots);
         let _ = std::fs::remove_file(&req.breakglass_out);
@@ -421,6 +470,8 @@ where
     Ok(EnrollOutcome {
         bundle,
         breakglass_manifest: bg_res.manifest,
+        recovery_key: dedicated_recovery_key,
+        escrow_receipt,
         warnings,
     })
 }

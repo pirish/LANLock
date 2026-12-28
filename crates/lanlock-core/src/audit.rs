@@ -51,6 +51,8 @@ pub enum AuditOutcome {
     AdminCredentialReset,
     BackupExported,
     BackupRestored,
+    EnrollmentTokenIssued,
+    EnrollmentTokenRevoked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

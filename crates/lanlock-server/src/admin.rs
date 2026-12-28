@@ -9,6 +9,7 @@ use axum::{
 };
 use chrono::Utc;
 use lanlock_core::{
+    appliance::{format_fingerprint_short, format_server_fingerprint_sha256},
     audit::{AuditCheckpoint, AuditComponent, AuditEvent, AuditOutcome},
     model::{
         AttestationPolicy, ClientIdentity, ClientStatus, DuressAction, DuressMode,
@@ -726,8 +727,116 @@ async fn audit_export_handler(
     }))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerIdentityInfo {
+    pub server_ed25519_pk_hex: String,
+    pub fingerprint_sha256: String,
+    pub fingerprint_short: String,
+    pub unlock_port: u16,
+    pub protocol_version: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootstrapPolicySummary {
+    pub policy_id: Uuid,
+    pub name: String,
+    pub duress_mode: DuressMode,
+    pub beacon_threshold_m: u8,
+    pub beacon_total_n: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootstrapBeaconSummary {
+    pub beacon_id: String,
+    pub exchange_url: String,
+    pub beacon_ed25519_pk_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallerBootstrapResponse {
+    pub identity: ServerIdentityInfo,
+    pub default_policy_id: Option<Uuid>,
+    pub policies: Vec<BootstrapPolicySummary>,
+    pub beacons: Vec<BootstrapBeaconSummary>,
+    pub token_id: Uuid,
+    pub token_remaining_uses: Option<u32>,
+    pub token_expires_in_secs: u64,
+}
+
+fn build_server_identity_info(state: &ServerRuntimeState) -> ServerIdentityInfo {
+    let pk = state.server_sk().verifying_key().to_bytes();
+    let fp = format_server_fingerprint_sha256(&pk);
+    ServerIdentityInfo {
+        server_ed25519_pk_hex: hex::encode(pk),
+        fingerprint_short: format_fingerprint_short(&fp),
+        fingerprint_sha256: fp,
+        unlock_port: 7443,
+        protocol_version: 1,
+    }
+}
+
+/// Unauthenticated read-only server identity endpoint for explicit fingerprint verification (`FR-032`).
+/// Operators MUST visually compare or pin `fingerprint_sha256` before proceeding (no silent blind TOFU).
+async fn identity_handler(
+    State(state): State<Arc<ServerRuntimeState>>,
+) -> Json<ServerIdentityInfo> {
+    Json(build_server_identity_info(&state))
+}
+
+/// Authenticated non-consuming installer discovery endpoint (`FR-032`, `FR-037`).
+/// Validates the `Enroll` bearer token using `peek()` so testing connectivity in Anaconda never
+/// burns a single-use enrollment token prior to post-install execution.
+async fn bootstrap_handler(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+) -> Result<Json<InstallerBootstrapResponse>, StatusCode> {
+    let bearer = extract_bearer(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    let tok_summary = state
+        .token_store
+        .peek(bearer, TokenScope::Enroll)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+
+    let default_policy_id = state.appliance_meta().and_then(|m| m.default_policy_id);
+    let policies = state
+        .store
+        .list_policies()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .into_iter()
+        .map(|p| BootstrapPolicySummary {
+            policy_id: p.policy_id,
+            name: p.name,
+            duress_mode: p.duress_config.effective_mode(),
+            beacon_threshold_m: p.beacon_threshold_m,
+            beacon_total_n: p.beacon_total_n,
+        })
+        .collect();
+    let beacons = state
+        .store
+        .list_beacon_relays()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .into_iter()
+        .map(|b| BootstrapBeaconSummary {
+            beacon_id: b.beacon_id,
+            exchange_url: b.exchange_url,
+            beacon_ed25519_pk_hex: hex::encode(b.beacon_ed25519_pk),
+        })
+        .collect();
+
+    Ok(Json(InstallerBootstrapResponse {
+        identity: build_server_identity_info(&state),
+        default_policy_id,
+        policies,
+        beacons,
+        token_id: tok_summary.token_id,
+        token_remaining_uses: tok_summary.remaining_uses,
+        token_expires_in_secs: tok_summary.expires_in_secs,
+    }))
+}
+
 pub fn build_admin_router(state: Arc<ServerRuntimeState>) -> Router {
     Router::new()
+        .route("/v1/admin/identity", get(identity_handler))
+        .route("/v1/admin/bootstrap", get(bootstrap_handler))
         .route("/v1/admin/enroll", post(enroll_handler))
         .route("/v1/admin/rotate", post(rotate_handler))
         .route("/v1/admin/revoke", post(revoke_handler))

@@ -8,7 +8,10 @@ use std::{
 
 use clap::{Parser, Subcommand, ValueEnum};
 use lanlock_core::{
-    appliance::{SessionSecurityConfig, SessionSecurityPreset, DEFAULT_AUDIT_MAX_ENTRIES},
+    appliance::{
+        EnrollmentDescriptor, SessionSecurityConfig, SessionSecurityPreset,
+        DEFAULT_AUDIT_MAX_ENTRIES,
+    },
     audit::JsonlFileAuditSink,
     store::SqliteServerStore,
 };
@@ -117,6 +120,20 @@ enum ServerCommand {
     Backup {
         #[command(subcommand)]
         action: BackupCommand,
+    },
+    /// Format a copy-pasteable `LLDESC1:` Anaconda Enrollment Descriptor from local server identity (`FR-032`).
+    Descriptor {
+        #[arg(long, default_value = "/var/lib/lanlock-server")]
+        data_dir: PathBuf,
+        #[arg(long)]
+        server_admin_url: String,
+        #[arg(long)]
+        server_unlock_addr: String,
+        /// Optional env var holding the 64-hex enrollment token (prompts on stdin if omitted).
+        #[arg(long)]
+        enroll_token_env: Option<String>,
+        #[arg(long)]
+        policy_id: Option<uuid::Uuid>,
     },
 }
 
@@ -565,5 +582,49 @@ async fn main() -> ExitCode {
                 }
             }
         },
+        ServerCommand::Descriptor {
+            data_dir,
+            server_admin_url,
+            server_unlock_addr,
+            enroll_token_env,
+            policy_id,
+        } => {
+            let loaded = match load_appliance(&data_dir) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("lanlock-server descriptor: failed loading appliance: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let tok = match read_secret(
+                enroll_token_env.as_deref(),
+                "Enter 64-hex enrollment token: ",
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("lanlock-server descriptor: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let pk = loaded.server_sk.verifying_key().to_bytes();
+            match EnrollmentDescriptor::new(
+                server_admin_url,
+                server_unlock_addr,
+                &pk,
+                tok.as_str().to_string(),
+                policy_id,
+            )
+            .and_then(|d| d.encode())
+            {
+                Ok(encoded) => {
+                    println!("{encoded}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("lanlock-server descriptor failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }

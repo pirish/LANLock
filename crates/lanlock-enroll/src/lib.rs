@@ -3,6 +3,7 @@
 
 pub mod admin_ops;
 pub mod breakglass;
+pub mod escrow;
 pub mod initramfs;
 pub mod registration;
 pub mod workflow;
