@@ -1,0 +1,26 @@
+[tool.ruff]
+target-version = "py39"
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "B",   # flake8-bugbear
+    "S",   # flake8-bandit security checks
+]
+ignore = [
+    "E501",  # handled by ruff formatter
+    "S101",  # allow assert in tests
+    "S105",  # false positives on constant names like REDACTED_MARKER / flag names
+    "S106",  # false positives on test fixtures
+    "S310",  # urllib.request.urlopen validated explicitly in discovery.py
+    "S603",  # subprocess calls pass fixed argv lists without shell=True
+    "S607",  # standard Linux system tools (blkid, dnf) resolved via PATH
+]
+
+[tool.ruff.lint.per-file-ignores]
+"anaconda/tests/*.py" = ["S"]
+"interop/*.py" = ["S"]

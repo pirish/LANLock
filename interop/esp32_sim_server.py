@@ -17,7 +17,6 @@ import json
 import os
 import socket
 import struct
-import sys
 
 FRAME_MAGIC = b"LL"
 PROTO_VER_MAJ = 1
@@ -231,6 +230,7 @@ def ed25519_verify(pk: bytes, msg: bytes, sig: bytes) -> bool:
 
 # ==================== Pure-Python RFC 8439 ChaCha20-Poly1305 ====================
 
+
 def _rotl32(v: int, c: int) -> int:
     return ((v << c) & 0xFFFFFFFF) | (v >> (32 - c))
 
@@ -317,6 +317,7 @@ def aead_open(key: bytes, seq: int, aad: bytes, ciphertext_with_tag: bytes):
 
 # ==================== RFC 5869 HKDF-SHA256 ====================
 
+
 def hkdf_extract(salt: bytes, ikm: bytes) -> bytes:
     return hmac.new(salt, ikm, hashlib.sha256).digest()
 
@@ -333,6 +334,7 @@ def hkdf_expand(prk: bytes, info: bytes, length: int) -> bytes:
 
 
 # ==================== Minimal Canonical CBOR Codec ====================
+
 
 def _cbor_head(major: int, val: int) -> bytes:
     m = major << 5
@@ -433,6 +435,7 @@ def _cbor_decode_at(buf: bytes, pos: int):
 
 # ==================== Wire Framing & Constrained CORE_UNLOCK_V1 Responder ====================
 
+
 def recv_exact(conn: socket.socket, n: int) -> bytes:
     chunks = []
     rem = n
@@ -459,7 +462,9 @@ def read_frame(conn: socket.socket):
 def pack_plain_frame(msg_type: int, cbor_payload: bytes, ver_maj: int = PROTO_VER_MAJ) -> bytes:
     if len(cbor_payload) > MAX_PAYLOAD_LEN:
         raise ValueError("payload exceeds 16 KiB")
-    hdr = FRAME_MAGIC + struct.pack(">BBBBH", ver_maj, PROTO_VER_MIN, msg_type, 0, len(cbor_payload))
+    hdr = FRAME_MAGIC + struct.pack(
+        ">BBBBH", ver_maj, PROTO_VER_MIN, msg_type, 0, len(cbor_payload)
+    )
     return hdr + cbor_payload
 
 
@@ -534,7 +539,11 @@ def handle_client(conn: socket.socket, cfg: dict):
     except Exception:
         return
 
-    if ver_maj2 != PROTO_VER_MAJ or msg_type2 != MSG_ATTESTATION_SUBMIT or not (flags2 & FLAG_ENCRYPTED):
+    if (
+        ver_maj2 != PROTO_VER_MAJ
+        or msg_type2 != MSG_ATTESTATION_SUBMIT
+        or not (flags2 & FLAG_ENCRYPTED)
+    ):
         return
 
     pt = aead_open(k_c2s, 0, hdr2, payload2)

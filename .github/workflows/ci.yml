@@ -1,0 +1,154 @@
+name: CI (Lint & Tests)
+
+on:
+  push:
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Lint (Rust, Python, Shell, Config)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (rustfmt, clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Rust formatting check
+        run: cargo fmt --all -- --check
+
+      - name: Rust Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Ruff
+        uses: astral-sh/setup-ruff@v3
+        with:
+          version: "0.15.9"
+
+      - name: Python Ruff lint & format check
+        run: |
+          ruff check anaconda/ interop/ .github/scripts/
+          ruff format --check anaconda/ interop/ .github/scripts/
+
+      - name: ShellCheck & Bash syntax check
+        run: |
+          shellcheck -x \
+            dracut/90lanlock/module-setup.sh \
+            deploy/pi-zero/install-pi-zero.sh \
+            deploy/anaconda/build-updates-img.sh
+          bash -n \
+            dracut/90lanlock/module-setup.sh \
+            deploy/pi-zero/install-pi-zero.sh \
+            deploy/anaconda/build-updates-img.sh
+
+      - name: Validate XML (Glade & D-Bus policy) and TOML files
+        run: |
+          python3 - <<'PY'
+          import pathlib, tomllib, xml.etree.ElementTree as ET
+          for xml_path in (
+              "anaconda/org_lanlock_enrollment/gui/spokes/lanlock_spoke.glade",
+              "anaconda/dbus/org.fedoraproject.Anaconda.Addons.LanLock.conf",
+          ):
+              ET.parse(xml_path)
+          for toml_path in pathlib.Path(".").rglob("*.toml"):
+              if "target" in toml_path.parts:
+                  continue
+              with toml_path.open("rb") as f:
+                  tomllib.load(f)
+          print("XML and TOML validation passed.")
+          PY
+
+  test-rust:
+    name: Rust Workspace Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Python (for ESP32 interop responder test)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run full Rust workspace test suite
+        run: cargo test --workspace
+
+  test-python-anaconda:
+    name: Python Anaconda Addon & SemVer Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Anaconda addon unit & integration tests
+        env:
+          PYTHONPATH: anaconda
+        run: python3 -m unittest discover -s anaconda/tests -v
+
+      - name: Verify SemVer calculator logic
+        run: |
+          python3 - <<'PY'
+          import importlib.util, sys
+          spec = importlib.util.spec_from_file_location("calc_semver", ".github/scripts/calc-semver.py")
+          mod = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = mod
+          spec.loader.exec_module(mod)
+          assert mod.detect_bump(["docs: update guide"]) == "none"
+          assert mod.detect_bump(["fix(client): retry backoff"]) == "patch"
+          assert mod.detect_bump(["fix: a", "feat(server): add bootstrap"]) == "minor"
+          assert mod.detect_bump(["feat!: drop v0 framing"]) == "major"
+          assert mod.detect_bump(["refactor: x\n\nBREAKING CHANGE: wire header"]) == "major"
+          ok, bump, ver = mod.compute_next_release(
+              last_tag=None, messages=["feat: initial"], initial_version=mod.SemVer(0, 1, 0)
+          )
+          assert (ok, bump, str(ver)) == (True, "minor", "0.1.0")
+          ok2, bump2, ver2 = mod.compute_next_release(
+              last_tag="v0.1.0", messages=["feat: anaconda"], initial_version=mod.SemVer(0, 1, 0)
+          )
+          assert (ok2, bump2, str(ver2)) == (True, "minor", "0.2.0")
+          ok3, bump3, ver3 = mod.compute_next_release(
+              last_tag="v0.1.0", messages=["docs: readme"], initial_version=mod.SemVer(0, 1, 0)
+          )
+          assert (ok3, bump3, str(ver3)) == (False, "none", "0.1.0")
+          print("SemVer calculator assertions passed.")
+          PY
+
+      - name: Verify Anaconda updates.img packaging (--no-binaries)
+        run: |
+          ./deploy/anaconda/build-updates-img.sh --out /tmp/lanlock-updates-ci.img --no-binaries
+          gzip -dc /tmp/lanlock-updates-ci.img | cpio -t --quiet | grep -q "org_lanlock_enrollment/installer_task.py"
+          rm -f /tmp/lanlock-updates-ci.img

@@ -121,4 +121,3 @@ Recorded on `2026-12-26` (`rustc 1.86.0`, `x86_64-unknown-linux-gnu`, `cargo bui
 - `target/release/lanlock-server`: `13 MiB` (unstripped standalone TCP daemon + bundled SQLite 3 WAL engine)
 - `target/release/lanlock-beacon`: `12 MiB` (unstripped standalone native `rustls` HTTPS + HTTP beacon + bundled SQLite 3 WAL engine)
 - `RUSTFLAGS="-D warnings" cargo test --workspace`: **37/37 tests passed** (19 unit tests + 18 integration tests across `SC-001`–`SC-006`).
-

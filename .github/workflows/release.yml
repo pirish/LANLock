@@ -1,0 +1,232 @@
+name: Build & Publish Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      force_bump:
+        description: "Force semantic version bump (auto uses Conventional Commits)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify CI (Lint & Tests)
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    name: Compute Semantic Version
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      previous_tag: ${{ steps.semver.outputs.previous_tag }}
+      bump: ${{ steps.semver.outputs.bump }}
+      version: ${{ steps.semver.outputs.version }}
+      tag: ${{ steps.semver.outputs.tag }}
+      should_release: ${{ steps.semver.outputs.should_release }}
+    steps:
+      - name: Checkout full history & tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Calculate next semantic version
+        id: semver
+        run: |
+          python3 .github/scripts/calc-semver.py \
+            --force-bump "${{ inputs.force_bump || 'auto' }}"
+
+  build-linux:
+    name: Build Artifacts (${{ matrix.label }})
+    needs: [verify, version]
+    if: needs.version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            arch: x86_64
+            cross_apt: ""
+            cc_env: ""
+            linker_env: ""
+            build_anaconda_img: true
+            bins: "lanlock lanlock-client lanlock-server lanlock-beacon"
+          - label: linux-aarch64
+            target: aarch64-unknown-linux-gnu
+            arch: aarch64
+            cross_apt: "gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake"
+            cc_env: "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc"
+            linker_env: "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc"
+            build_anaconda_img: true
+            bins: "lanlock lanlock-client lanlock-server lanlock-beacon"
+          - label: linux-armv6-pizero
+            target: arm-unknown-linux-gnueabihf
+            arch: armv6
+            cross_apt: "gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf cmake"
+            cc_env: "CC_arm_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc"
+            linker_env: "CARGO_TARGET_ARM_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc"
+            build_anaconda_img: false
+            bins: "lanlock-server"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install cross-compilation toolchain
+        if: matrix.cross_apt != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ${{ matrix.cross_apt }}
+
+      - name: Build release binaries
+        run: |
+          if [ -n "${{ matrix.cc_env }}" ]; then export "${{ matrix.cc_env }}"; fi
+          if [ -n "${{ matrix.linker_env }}" ]; then export "${{ matrix.linker_env }}"; fi
+          if [ "${{ matrix.arch }}" = "armv6" ]; then
+            cargo build --release --target "${{ matrix.target }}" -p lanlock-server
+          else
+            cargo build --release --target "${{ matrix.target }}" --workspace
+          fi
+
+      - name: Package release tarball & Anaconda updates.img
+        env:
+          REL_TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          mkdir -p dist
+          STAGE="dist/lanlock-${REL_TAG}-${{ matrix.label }}"
+          mkdir -p "${STAGE}/bin"
+
+          for bin in ${{ matrix.bins }}; do
+            install -m 0755 "target/${{ matrix.target }}/release/${bin}" "${STAGE}/bin/${bin}"
+          done
+
+          cp -a deploy/pi-zero "${STAGE}/pi-zero"
+          cp -a docs "${STAGE}/docs"
+          if [ "${{ matrix.arch }}" != "armv6" ]; then
+            cp -a dracut "${STAGE}/dracut"
+            cp -a deploy/anaconda "${STAGE}/anaconda-deploy"
+          fi
+
+          tar -C dist -czf "dist/lanlock-${REL_TAG}-${{ matrix.label }}.tar.gz" "lanlock-${REL_TAG}-${{ matrix.label }}"
+          rm -rf "${STAGE}"
+
+          if [ "${{ matrix.build_anaconda_img }}" = "true" ]; then
+            ./deploy/anaconda/build-updates-img.sh \
+              --bin-dir "target/${{ matrix.target }}/release" \
+              --out "dist/lanlock-anaconda-updates-${REL_TAG}-${{ matrix.arch }}.img"
+          fi
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifacts-${{ matrix.label }}
+          path: dist/*
+          if-no-files-found: error
+
+  build-anaconda-noarch:
+    name: Build Noarch Anaconda Overlay & RPM Assets
+    needs: [verify, version]
+    if: needs.version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build noarch Anaconda updates.img (for RPM-repo deployments)
+        env:
+          REL_TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          mkdir -p dist
+          ./deploy/anaconda/build-updates-img.sh \
+            --no-binaries \
+            --out "dist/lanlock-anaconda-updates-${REL_TAG}-noarch.img"
+          cp deploy/anaconda/lanlock-anaconda-addon.spec "dist/lanlock-anaconda-addon-${REL_TAG}.spec"
+          cp deploy/anaconda/kickstart-example.ks "dist/kickstart-example-${REL_TAG}.ks"
+
+      - name: Upload noarch artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifacts-anaconda-noarch
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Tag & Publish GitHub Release
+    needs: [version, build-linux, build-anaconda-noarch]
+    if: needs.version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create and push annotated SemVer tag
+        env:
+          REL_TAG: ${{ needs.version.outputs.tag }}
+          REL_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git rev-parse "${REL_TAG}" >/dev/null 2>&1; then
+            echo "Tag ${REL_TAG} already exists; skipping tag creation."
+          else
+            git tag -a "${REL_TAG}" -m "Release ${REL_TAG} (LAN Lock ${REL_VERSION})"
+            git push origin "${REL_TAG}"
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: "LAN Lock ${{ needs.version.outputs.tag }}"
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+          files: release-assets/*
