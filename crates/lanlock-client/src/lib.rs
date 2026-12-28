@@ -1,3 +1,4 @@
+pub mod adapters;
 pub mod askpass;
 pub mod duress;
 pub mod orchestrator;

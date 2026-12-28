@@ -1,11 +1,11 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
-    extract::{ConnectInfo, Form, Path as AxumPath, State},
+    extract::{ConnectInfo, Form, Path as AxumPath, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Redirect, Response},
-    routing::{get, post},
-    Router,
+    routing::{delete, get, post},
+    Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chrono::Utc;
@@ -43,6 +43,10 @@ use crate::{
         decrypt_and_validate_backup, export_encrypted_backup_bytes, verify_encrypted_backup_bytes,
     },
     health::probe_all_beacons,
+    management::{
+        ClientBaselinePatch, IssueTokenRequest, LocalManagementService, ManagementError,
+        PanicActionRequest, ServerManagementService, UpsertBeaconRequest,
+    },
     ServerRuntimeState,
 };
 
@@ -2276,6 +2280,474 @@ async fn settings_totp_post(
     Redirect::to("/settings").into_response()
 }
 
+// ==================== Shared JSON Management API (`/api/v1/mgmt/*`, FR-047, U3) ====================
+
+fn mgmt_err_response(err: ManagementError) -> Response {
+    match err {
+        ManagementError::Unauthorized(m) => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": m })),
+        )
+            .into_response(),
+        ManagementError::LockedOut(secs) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": format!("locked out for {secs}s"), "lockout_secs": secs })),
+        )
+            .into_response(),
+        ManagementError::Validation(m) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": m })),
+        )
+            .into_response(),
+        ManagementError::ConfirmationRequired(m) => (
+            StatusCode::PRECONDITION_FAILED,
+            Json(serde_json::json!({ "error": m })),
+        )
+            .into_response(),
+        ManagementError::NotFound(m) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": m })),
+        )
+            .into_response(),
+        ManagementError::Internal(m) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": m })),
+        )
+            .into_response(),
+    }
+}
+
+fn require_mgmt_bearer(
+    state: &ServerRuntimeState,
+    headers: &HeaderMap,
+) -> Result<ActiveSession, Response> {
+    let raw = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let sec_cfg = state.session_security();
+    if let Some(session) = state.sessions.validate(raw, &sec_cfg) {
+        return Ok(session);
+    }
+    let mut ev = AuditEvent::new(
+        AuditComponent::LanLockServer,
+        None,
+        AuditOutcome::UnauthorizedAdminAccess,
+        ReasonCode::AuthFailed.as_u16(),
+        state.monotonic_ms(),
+    );
+    ev.trigger_source = Some("mgmt_api_unauthorized".to_string());
+    state.record_audit(ev);
+    Err(mgmt_err_response(ManagementError::Unauthorized(
+        "invalid or expired session token".to_string(),
+    )))
+}
+
+#[derive(Deserialize)]
+struct MgmtLoginBody {
+    username: String,
+    password: String,
+    #[serde(default)]
+    totp_code: Option<String>,
+}
+
+async fn mgmt_login_post(
+    State(state): State<Arc<ServerRuntimeState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<MgmtLoginBody>,
+) -> Response {
+    let svc = LocalManagementService::new(state);
+    match svc
+        .authenticate(
+            &body.username,
+            &body.password,
+            body.totp_code.as_deref(),
+            &peer.ip().to_string(),
+        )
+        .await
+    {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => mgmt_err_response(e),
+    }
+}
+
+async fn mgmt_logout_post(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(tok) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+    {
+        state.sessions.revoke(tok);
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+async fn mgmt_dashboard_get(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_mgmt_bearer(&state, &headers) {
+        return r;
+    }
+    let svc = LocalManagementService::new(state);
+    match svc.dashboard_snapshot().await {
+        Ok(s) => Json(s).into_response(),
+        Err(e) => mgmt_err_response(e),
+    }
+}
+
+async fn mgmt_clients_get(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_mgmt_bearer(&state, &headers) {
+        return r;
+    }
+    let svc = LocalManagementService::new(state);
+    match svc.list_clients().await {
+        Ok(c) => Json(c).into_response(),
+        Err(e) => mgmt_err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct MgmtClientStatusBody {
+    status: ClientStatus,
+}
+
+async fn mgmt_client_status_post(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(body): Json<MgmtClientStatusBody>,
+) -> Response {
+    let session = match require_mgmt_bearer(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let svc = LocalManagementService::new(state);
+    match svc
+        .set_client_status(&session.username, id, body.status)
+        .await
+    {
+        Ok(c) => Json(c).into_response(),
+        Err(e) => mgmt_err_response(e),
+    }
+}
+
+async fn mgmt_client_baseline_post(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(patch): Json<ClientBaselinePatch>,
+) -> Response {
+    let session = match require_mgmt_bearer(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let svc = LocalManagementService::new(state);
+    match svc
+        .update_client_baseline(&session.username, id, patch)
+        .await
+    {
+        Ok(c) => Json(c).into_response(),
+        Err(e) => mgmt_err_response(e),
+    }
+}
+
+async fn mgmt_tokens_post(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+    Json(req): Json<IssueTokenRequest>,
+) -> Response {
+    let session = match require_mgmt_bearer(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let svc = LocalManagementService::new(state);
+    match svc.issue_enrollment_token(&session.username, req).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => mgmt_err_response(e),
+    }
+}
+
+async fn mgmt_policies_get(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_mgmt_bearer(&state, &headers) {
+        return r;
+    }
+    let svc = LocalManagementService::new(state);
+    match svc.list_policies().await {
+        Ok(p) => Json(p).into_response(),
+        Err(e) => mgmt_err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct MgmtPolicyPostBody {
+    policy: AttestationPolicy,
+    #[serde(default)]
+    confirmation_phrase: Option<String>,
+}
+
+async fn mgmt_policies_post(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+    Json(body): Json<MgmtPolicyPostBody>,
+) -> Response {
+    let session = match require_mgmt_bearer(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let svc = LocalManagementService::new(state);
+    match svc
+        .upsert_policy(
+            &session.username,
+            body.policy,
+            body.confirmation_phrase.as_deref(),
+        )
+        .await
+    {
+        Ok(p) => Json(p).into_response(),
+        Err(e) => mgmt_err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct MgmtAuditQuery {
+    #[serde(default = "default_audit_limit")]
+    limit: usize,
+}
+
+fn default_audit_limit() -> usize {
+    100
+}
+
+async fn mgmt_audit_get(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+    Query(q): Query<MgmtAuditQuery>,
+) -> Response {
+    if let Err(r) = require_mgmt_bearer(&state, &headers) {
+        return r;
+    }
+    let svc = LocalManagementService::new(state);
+    match svc.list_audits(q.limit).await {
+        Ok(a) => Json(a).into_response(),
+        Err(e) => mgmt_err_response(e),
+    }
+}
+
+async fn mgmt_beacons_get(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_mgmt_bearer(&state, &headers) {
+        return r;
+    }
+    let svc = LocalManagementService::new(state);
+    match svc.list_beacons().await {
+        Ok(b) => Json(b).into_response(),
+        Err(e) => mgmt_err_response(e),
+    }
+}
+
+async fn mgmt_beacons_post(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertBeaconRequest>,
+) -> Response {
+    let session = match require_mgmt_bearer(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let svc = LocalManagementService::new(state);
+    match svc.upsert_beacon(&session.username, req).await {
+        Ok(b) => Json(b).into_response(),
+        Err(e) => mgmt_err_response(e),
+    }
+}
+
+async fn mgmt_beacons_delete(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let session = match require_mgmt_bearer(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let svc = LocalManagementService::new(state);
+    match svc.remove_beacon(&session.username, &id).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => mgmt_err_response(e),
+    }
+}
+
+async fn mgmt_beacons_probe_all_post(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_mgmt_bearer(&state, &headers) {
+        return r;
+    }
+    let svc = LocalManagementService::new(state);
+    match svc.probe_beacons(None).await {
+        Ok(h) => Json(h).into_response(),
+        Err(e) => mgmt_err_response(e),
+    }
+}
+
+async fn mgmt_beacons_probe_one_post(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = require_mgmt_bearer(&state, &headers) {
+        return r;
+    }
+    let svc = LocalManagementService::new(state);
+    match svc.probe_beacons(Some(&id)).await {
+        Ok(h) => Json(h).into_response(),
+        Err(e) => mgmt_err_response(e),
+    }
+}
+
+async fn mgmt_watchdog_pairing_post(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+    Json(cfg): Json<WatchdogPairingConfig>,
+) -> Response {
+    let session = match require_mgmt_bearer(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let svc = LocalManagementService::new(state);
+    match svc.update_watchdog_pairing(&session.username, cfg).await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => mgmt_err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct MgmtBackupExportBody {
+    passphrase: String,
+}
+
+async fn mgmt_backup_export_post(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+    Json(body): Json<MgmtBackupExportBody>,
+) -> Response {
+    let session = match require_mgmt_bearer(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let svc = LocalManagementService::new(state);
+    match svc.export_backup(&session.username, &body.passphrase).await {
+        Ok(bytes) => Json(serde_json::json!({ "data_b64": B64.encode(bytes) })).into_response(),
+        Err(e) => mgmt_err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct MgmtBackupVerifyBody {
+    archive_b64: String,
+    passphrase: String,
+}
+
+async fn mgmt_backup_verify_post(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+    Json(body): Json<MgmtBackupVerifyBody>,
+) -> Response {
+    if let Err(r) = require_mgmt_bearer(&state, &headers) {
+        return r;
+    }
+    let bytes = match B64.decode(&body.archive_b64) {
+        Ok(b) => b,
+        Err(_) => {
+            return mgmt_err_response(ManagementError::Validation(
+                "invalid archive_b64".to_string(),
+            ))
+        }
+    };
+    let svc = LocalManagementService::new(state);
+    match svc.verify_backup(&bytes, &body.passphrase).await {
+        Ok(s) => Json(s).into_response(),
+        Err(e) => mgmt_err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct MgmtEsp32ExportBody {
+    passphrase: String,
+    #[serde(default)]
+    client_ids: Option<Vec<Uuid>>,
+}
+
+async fn mgmt_esp32_export_post(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+    Json(body): Json<MgmtEsp32ExportBody>,
+) -> Response {
+    let session = match require_mgmt_bearer(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let svc = LocalManagementService::new(state);
+    match svc
+        .export_esp32_bundle(&session.username, &body.passphrase, body.client_ids)
+        .await
+    {
+        Ok(bytes) => Json(serde_json::json!({ "data_b64": B64.encode(bytes) })).into_response(),
+        Err(e) => mgmt_err_response(e),
+    }
+}
+
+async fn mgmt_panic_activate_post(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+    Json(req): Json<PanicActionRequest>,
+) -> Response {
+    let session = match require_mgmt_bearer(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let svc = LocalManagementService::new(state);
+    match svc.activate_panic(&session.username, req).await {
+        Ok(rec) => Json(rec).into_response(),
+        Err(e) => mgmt_err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct MgmtPanicClearBody {
+    scope: PanicScope,
+}
+
+async fn mgmt_panic_clear_post(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+    Json(body): Json<MgmtPanicClearBody>,
+) -> Response {
+    let session = match require_mgmt_bearer(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let svc = LocalManagementService::new(state);
+    match svc.clear_panic(&session.username, body.scope).await {
+        Ok(rec) => Json(rec).into_response(),
+        Err(e) => mgmt_err_response(e),
+    }
+}
+
 pub fn build_webui_router(state: Arc<ServerRuntimeState>) -> Router {
     Router::new()
         .route("/assets/style.css", get(css_handler))
@@ -2314,5 +2786,49 @@ pub fn build_webui_router(state: Arc<ServerRuntimeState>) -> Router {
         .route("/settings/security", post(settings_security_post))
         .route("/settings/watchdog", post(settings_watchdog_post))
         .route("/settings/totp", post(settings_totp_post))
+        // Shared JSON Management API for Remote TUI & Automation (`FR-047`, `U3`)
+        .route("/api/v1/mgmt/login", post(mgmt_login_post))
+        .route("/api/v1/mgmt/logout", post(mgmt_logout_post))
+        .route("/api/v1/mgmt/dashboard", get(mgmt_dashboard_get))
+        .route("/api/v1/mgmt/clients", get(mgmt_clients_get))
+        .route(
+            "/api/v1/mgmt/clients/:id/status",
+            post(mgmt_client_status_post),
+        )
+        .route(
+            "/api/v1/mgmt/clients/:id/baseline",
+            post(mgmt_client_baseline_post),
+        )
+        .route("/api/v1/mgmt/tokens", post(mgmt_tokens_post))
+        .route(
+            "/api/v1/mgmt/policies",
+            get(mgmt_policies_get).post(mgmt_policies_post),
+        )
+        .route("/api/v1/mgmt/audit", get(mgmt_audit_get))
+        .route(
+            "/api/v1/mgmt/beacons",
+            get(mgmt_beacons_get).post(mgmt_beacons_post),
+        )
+        .route("/api/v1/mgmt/beacons/:id", delete(mgmt_beacons_delete))
+        .route(
+            "/api/v1/mgmt/beacons/probe",
+            post(mgmt_beacons_probe_all_post),
+        )
+        .route(
+            "/api/v1/mgmt/beacons/:id/probe",
+            post(mgmt_beacons_probe_one_post),
+        )
+        .route(
+            "/api/v1/mgmt/watchdog/pairing",
+            post(mgmt_watchdog_pairing_post),
+        )
+        .route("/api/v1/mgmt/backup/export", post(mgmt_backup_export_post))
+        .route("/api/v1/mgmt/backup/verify", post(mgmt_backup_verify_post))
+        .route("/api/v1/mgmt/esp32/export", post(mgmt_esp32_export_post))
+        .route(
+            "/api/v1/mgmt/panic/activate",
+            post(mgmt_panic_activate_post),
+        )
+        .route("/api/v1/mgmt/panic/clear", post(mgmt_panic_clear_post))
         .with_state(state)
 }

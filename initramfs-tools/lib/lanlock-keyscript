@@ -1,0 +1,30 @@
+#!/bin/sh
+# Debian/Ubuntu crypttab keyscript wrapping the shared `lanlock-client` binary (`FR-048`).
+# Falls back immediately and cleanly to `/lib/cryptsetup/askpass` on outage, timeout, or Ctrl+C.
+set -eu
+
+LANLOCK_BIN="${LANLOCK_CLIENT_BIN:-/usr/bin/lanlock-client}"
+LANLOCK_CFG="${LANLOCK_CONFIG:-/etc/lanlock/client.json}"
+ASKPASS_BIN="${LANLOCK_ASKPASS_BIN:-/lib/cryptsetup/askpass}"
+VOLUME_REF="${CRYPTTAB_SOURCE:-${1:-}}"
+CRYPT_NAME="${CRYPTTAB_NAME:-cryptroot}"
+
+if [ -x "$LANLOCK_BIN" ] && [ -r "$LANLOCK_CFG" ]; then
+    if [ -n "$VOLUME_REF" ]; then
+        if "$LANLOCK_BIN" keyscript --config "$LANLOCK_CFG" --volume "$VOLUME_REF"; then
+            exit 0
+        fi
+    else
+        if "$LANLOCK_BIN" keyscript --config "$LANLOCK_CFG"; then
+            exit 0
+        fi
+    fi
+fi
+
+# Clean fail-closed fallback to standard interactive LUKS console passphrase prompt
+if [ -x "$ASKPASS_BIN" ]; then
+    exec "$ASKPASS_BIN" "LAN Lock unavailable — enter passphrase for ${CRYPT_NAME}: "
+fi
+printf 'LAN Lock unavailable — enter passphrase for %s: ' "$CRYPT_NAME" >&2
+IFS= read -r pass
+printf '%s' "$pass"

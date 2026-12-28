@@ -1,0 +1,70 @@
+#!/bin/sh
+# Arch Linux mkinitcpio runtime hook for classic BusyBox `encrypt` flow (`FR-048`, `SC-020`).
+# Installed at /usr/lib/initcpio/hooks/lanlock.
+
+run_hook() {
+    LANLOCK_BIN="${LANLOCK_CLIENT_BIN:-/usr/bin/lanlock-client}"
+    LANLOCK_CFG="${LANLOCK_CONFIG:-/etc/lanlock/client.json}"
+    NET_CONF="/etc/lanlock/initramfs-net.conf"
+
+    if [ ! -x "$LANLOCK_BIN" ] || [ ! -r "$LANLOCK_CFG" ]; then
+        return 0
+    fi
+
+    if [ -r "$NET_CONF" ]; then
+        # shellcheck disable=SC1090
+        . "$NET_CONF"
+        if [ -n "${LANLOCK_IFACE:-}" ]; then
+            ip link set dev "$LANLOCK_IFACE" up 2>/dev/null || true
+            if [ "${LANLOCK_NET_MODE:-dhcp}" = "static" ] && [ -n "${LANLOCK_STATIC_CIDR:-}" ]; then
+                ip addr replace "$LANLOCK_STATIC_CIDR" dev "$LANLOCK_IFACE" 2>/dev/null || true
+                if [ -n "${LANLOCK_STATIC_GATEWAY:-}" ]; then
+                    ip route replace default via "$LANLOCK_STATIC_GATEWAY" dev "$LANLOCK_IFACE" 2>/dev/null || true
+                fi
+                if [ -n "${LANLOCK_STATIC_DNS:-}" ]; then
+                    : > /etc/resolv.conf
+                    for ns in $LANLOCK_STATIC_DNS; do
+                        printf 'nameserver %s\n' "$ns" >> /etc/resolv.conf
+                    done
+                fi
+            elif command -v dhcpcd >/dev/null 2>&1; then
+                dhcpcd -1 -t 20 "$LANLOCK_IFACE" >/dev/null 2>&1 || true
+            elif command -v udhcpc >/dev/null 2>&1; then
+                udhcpc -q -n -t 10 -i "$LANLOCK_IFACE" >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
+
+    # Unlock primary cryptdevice if provided on kernel cmdline (`cryptdevice=UUID=...:name`)
+    if [ -n "${cryptdevice:-}" ]; then
+        dev_spec="${cryptdevice%%:*}"
+        map_name="${cryptdevice#*:}"
+        map_name="${map_name%%:*}"
+        resolved="$dev_spec"
+        case "$dev_spec" in
+            UUID=*)
+                resolved="/dev/disk/by-uuid/${dev_spec#UUID=}"
+                ;;
+        esac
+        if [ -b "$resolved" ] && [ ! -b "/dev/mapper/${map_name}" ]; then
+            if "$LANLOCK_BIN" keyscript --config "$LANLOCK_CFG" --volume "$dev_spec" \
+                | cryptsetup open --key-file=- "$resolved" "$map_name" 2>/dev/null; then
+                echo "lanlock: unlocked ${map_name} automatically"
+            else
+                echo "lanlock: falling back to interactive console passphrase for ${map_name}"
+            fi
+        fi
+    fi
+}
+
+run_cleanuphook() {
+    NET_CONF="/etc/lanlock/initramfs-net.conf"
+    if [ -r "$NET_CONF" ]; then
+        # shellcheck disable=SC1090
+        . "$NET_CONF"
+        if [ -n "${LANLOCK_IFACE:-}" ] && command -v ip >/dev/null 2>&1; then
+            ip addr flush dev "$LANLOCK_IFACE" 2>/dev/null || true
+            ip link set dev "$LANLOCK_IFACE" down 2>/dev/null || true
+        fi
+    fi
+}

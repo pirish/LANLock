@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Arch Linux mkinitcpio build hook for systemd `sd-encrypt` flow (`FR-048`, `SC-020`).
+# Installed at /usr/lib/initcpio/install/sd-lanlock; mirrors RHEL `dracut/90lanlock`.
+
+build() {
+    add_binary /usr/bin/lanlock-client
+    if [[ -r /etc/lanlock/client.json ]]; then
+        add_file /etc/lanlock/client.json
+    fi
+    if [[ -r /etc/ssl/certs/ca-certificates.crt ]]; then
+        add_file /etc/ssl/certs/ca-certificates.crt
+    fi
+
+    add_systemd_unit lanlock-askpass.service
+    add_symlink /usr/lib/systemd/system/cryptsetup.target.wants/lanlock-askpass.service ../lanlock-askpass.service
+}
+
+help() {
+    cat <<'HELPEOF'
+This hook installs the transient LAN Lock systemd-ask-password early-boot agent
+for Arch Linux systemd initramfs (`sd-encrypt`), preserving immediate interactive
+console passphrase override and exiting cleanly before switch-root.
+HELPEOF
+}

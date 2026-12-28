@@ -4,6 +4,10 @@ Operational guides, architecture references, and runbooks for **LAN Lock** — u
 
 ## Guides
 
+- **[ESP32 / MicroPython Companion Server Guide](./esp32-companion.md)**: Sub-watt MicroPython `CORE_UNLOCK_V1` server companion, encrypted `LANLOCK_ESP32_V1` bundle export/migration, USB/serial provisioning, and ESP32 Flash Encryption / Secure Boot v2 hardening.
+- **[Server Terminal User Interface (TUI) Guide](./server-tui.md)**: Headless keyboard-driven `lanlock-tui` (local-direct mode working with Web UI disabled, plus optional remote HTTPS mode with strict leaf TLS SHA-256 pinning).
+- **[Debian (`initramfs-tools`) & Arch (`mkinitcpio`) Client Guide](./debian-arch-clients.md)**: Native Debian/Ubuntu `cryptsetup-initramfs` keyscript + console fallback and Arch BusyBox `encrypt` & systemd `sd-encrypt` modules reusing the shared `lanlock-client` core.
+- **[Optional Clevis Pin & `systemd-cryptsetup` Adapter Guide](./clevis-systemd-cryptsetup.md)**: RFC 7516 JWE Clevis `lanlock` pin (standalone and 2-of-2 SSS `tpm2` + `lanlock`) and `libcryptsetup-token-lanlock.so` LUKS2 token plugin preserving split-secret, fail-closed, and duress guarantees.
 - **[Lock-Server Verification Watchdog & Automated Dead-Man Switch](./watchdog-dead-man-switch.md)**: Off-site VPS deployment, Ed25519 challenge-response pairing, heartbeat/timeout sizing, Cloudflare/webhook/RFC 2136 TSIG DNS & off-site beacon lockdown actuators, HTTPS pre-trip alert webhooks, time-bounded maintenance snooze, and latched-trip recovery runbook.
 - **[RHEL Anaconda Installer Plugin (Day-Zero Enrollment)](./anaconda-installer-plugin.md)**: Bootable `updates.img` and RPM packaging, interactive GUI/TUI day-zero walkthrough, `LLDESC1:` Enrollment Descriptors, complete Kickstart `%addon org_lanlock_enrollment` reference, bounded multi-use tokens, `LANLOCKBG2` asymmetric HTTPS escrow & offline recovery, token scrubbing verification, and install-failure recovery.
 - **[LAN Lock Server Appliance (Pi Zero), Management Web UI & Encrypted Backup Guide](./server-appliance-and-webui.md)**: Pi Zero installation, hardened systemd setup, `init` vs. `--allow-web-init`, HTTPS Web UI & optional TOTP 2FA, local `reset-admin` recovery, SD-card checkpointed audit retention, and `< 5 minute` encrypted `.llbak` hardware migration.
@@ -17,6 +21,7 @@ Operational guides, architecture references, and runbooks for **LAN Lock** — u
 - [Feature 004 — LAN Lock Server Appliance (Pi Zero), Management Web UI & Encrypted Backup/Export](../specs/004-server-appliance-webui-backup/spec.md)
 - [Feature 005 — RHEL Anaconda Installer Plugin for Day-Zero Enrollment](../specs/005-rhel-anaconda-installer-plugin/spec.md)
 - [Feature 006 — Lock-Server Verification Watchdog & Automated Dead-Man Switch](../specs/006-watchdog-dead-man-switch/spec.md)
+- [Feature 007 — Post-v1 Ecosystem Expansion (ESP32 Companion, Server TUI, Debian/Arch Clients, Clevis & `systemd-cryptsetup`)](../specs/007-post-v1-ecosystem-expansion/spec.md)
 
 ## Development & Pre-Commit Checks
 

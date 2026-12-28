@@ -1,0 +1,26 @@
+#!/bin/sh
+# Debian/Ubuntu initramfs-tools local-bottom cleanup before switch-root (`FR-048`).
+# Leaves zero residual initramfs daemons or transient early-boot state.
+PREREQ=""
+
+prereqs() {
+    echo "$PREREQ"
+}
+
+case "${1:-}" in
+    prereqs)
+        prereqs
+        exit 0
+        ;;
+esac
+
+NET_CONF="/etc/lanlock/initramfs-net.conf"
+if [ -r "$NET_CONF" ]; then
+    # shellcheck disable=SC1090
+    . "$NET_CONF"
+    if [ -n "${LANLOCK_IFACE:-}" ] && command -v ip >/dev/null 2>&1; then
+        ip addr flush dev "$LANLOCK_IFACE" 2>/dev/null || true
+        ip link set dev "$LANLOCK_IFACE" down 2>/dev/null || true
+    fi
+fi
+exit 0

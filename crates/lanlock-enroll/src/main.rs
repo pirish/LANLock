@@ -19,12 +19,16 @@ use lanlock_core::{
     model::{DuressMode, PostDuressAction},
 };
 use lanlock_enroll::{
+    adapters::{bind_luks2_lanlock_token, unbind_luks2_lanlock_token, validate_luks2_token_json},
     admin_ops::{
         panic_arm, panic_clear, parse_panic_scope, reauthorize_client, update_duress_policy,
         verify_audit_export_file, DuressPolicyUpdateParams,
     },
     breakglass::{decrypt_envelope_auto, generate_breakglass_asymmetric_keypair},
-    initramfs::DracutAdapter,
+    initramfs::{
+        detect_initramfs_backend, DracutAdapter, InitramfsAdapter, InitramfsBackendKind,
+        InitramfsToolsAdapter, MkinitcpioAdapter,
+    },
     registration::{
         OfflineBundleRegistrationClient, OnlineTokenRegistrationClient, RegistrationClient,
     },
@@ -52,6 +56,88 @@ struct Cli {
 enum CliNetMode {
     Dhcp,
     Static,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliInitramfsBackend {
+    Auto,
+    Dracut,
+    InitramfsTools,
+    Mkinitcpio,
+    MkinitcpioSd,
+}
+
+fn build_initramfs_adapter(
+    choice: CliInitramfsBackend,
+    config_path: PathBuf,
+    dracut_conf_path: PathBuf,
+    skip_rebuild: bool,
+) -> Box<dyn InitramfsAdapter> {
+    let kind = match choice {
+        CliInitramfsBackend::Auto => detect_initramfs_backend(),
+        CliInitramfsBackend::Dracut => InitramfsBackendKind::Dracut,
+        CliInitramfsBackend::InitramfsTools => InitramfsBackendKind::InitramfsTools,
+        CliInitramfsBackend::Mkinitcpio => InitramfsBackendKind::MkinitcpioBusyBox,
+        CliInitramfsBackend::MkinitcpioSd => InitramfsBackendKind::MkinitcpioSystemd,
+    };
+    match kind {
+        InitramfsBackendKind::Dracut => Box::new(DracutAdapter::with_paths(
+            config_path,
+            dracut_conf_path,
+            skip_rebuild,
+        )),
+        InitramfsBackendKind::InitramfsTools => Box::new(InitramfsToolsAdapter::with_paths(
+            config_path,
+            PathBuf::from("/etc/lanlock/initramfs-net.conf"),
+            skip_rebuild,
+        )),
+        InitramfsBackendKind::MkinitcpioBusyBox => Box::new(MkinitcpioAdapter::with_paths(
+            config_path,
+            PathBuf::from("/etc/lanlock/initramfs-net.conf"),
+            PathBuf::from("/etc/mkinitcpio.conf.d/90-lanlock.conf"),
+            false,
+            skip_rebuild,
+        )),
+        InitramfsBackendKind::MkinitcpioSystemd => Box::new(MkinitcpioAdapter::with_paths(
+            config_path,
+            PathBuf::from("/etc/lanlock/initramfs-net.conf"),
+            PathBuf::from("/etc/mkinitcpio.conf.d/90-lanlock.conf"),
+            true,
+            skip_rebuild,
+        )),
+    }
+}
+
+#[derive(Subcommand)]
+enum TokenAction {
+    /// Bind a dedicated LUKS2 keyslot to a `type = "lanlock"` systemd-cryptsetup token (`FR-049`).
+    Bind {
+        #[arg(long)]
+        device: String,
+        #[arg(long)]
+        volume_uuid: String,
+        #[arg(long, default_value = "/etc/lanlock/client.json")]
+        config: PathBuf,
+        #[arg(long)]
+        token_out: PathBuf,
+    },
+    /// Validate a LUKS2 `type = "lanlock"` token JSON file for schema and zero-secret hygiene.
+    Validate {
+        #[arg(long = "in")]
+        input: PathBuf,
+    },
+    /// Print non-secret binding metadata of a LUKS2 `type = "lanlock"` token JSON file.
+    Status {
+        #[arg(long = "in")]
+        input: PathBuf,
+    },
+    /// Safely unbind a LAN Lock LUKS2 token keyslot while preserving manual recovery slot(s).
+    Unbind {
+        #[arg(long)]
+        device: String,
+        #[arg(long)]
+        keyslot: u8,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -205,6 +291,9 @@ enum Commands {
         config_out: PathBuf,
         #[arg(long, default_value = "/etc/dracut.conf.d/90-lanlock.conf")]
         dracut_conf_out: PathBuf,
+        /// Target Linux initramfs generator (`auto`, `dracut`, `initramfs-tools`, `mkinitcpio`, `mkinitcpio-sd`).
+        #[arg(long, value_enum, default_value_t = CliInitramfsBackend::Auto)]
+        initramfs: CliInitramfsBackend,
     },
     /// Non-destructive dry-run attestation and split-secret reachability verification.
     Verify {
@@ -228,6 +317,9 @@ enum Commands {
         offline_bundle: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         skip_initramfs: bool,
+        /// Target Linux initramfs generator (`auto`, `dracut`, `initramfs-tools`, `mkinitcpio`, `mkinitcpio-sd`).
+        #[arg(long, value_enum, default_value_t = CliInitramfsBackend::Auto)]
+        initramfs: CliInitramfsBackend,
     },
     /// Regenerate and verify a fresh offline Break-Glass Emergency Recovery Package.
     BreakglassExport {
@@ -273,6 +365,9 @@ enum Commands {
         offline_bundle: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         skip_initramfs: bool,
+        /// Target Linux initramfs generator (`auto`, `dracut`, `initramfs-tools`, `mkinitcpio`, `mkinitcpio-sd`).
+        #[arg(long, value_enum, default_value_t = CliInitramfsBackend::Auto)]
+        initramfs: CliInitramfsBackend,
     },
     /// Arm or clear authenticated panic mode on a LAN Lock server or off-site beacon.
     Panic {
@@ -330,6 +425,11 @@ enum Commands {
         input: PathBuf,
         #[arg(long)]
         node_pk_hex: Option<String>,
+    },
+    /// Manage optional `systemd-cryptsetup` LUKS2 `type = "lanlock"` external tokens (`FR-049`, `FR-050`).
+    Token {
+        #[command(subcommand)]
+        action: TokenAction,
     },
 }
 
@@ -472,6 +572,7 @@ async fn main() -> ExitCode {
             json_summary,
             config_out,
             dracut_conf_out,
+            initramfs: initramfs_choice,
         } => {
             if breakglass_passphrase_fd.is_some() && breakglass_pubkey.is_some() {
                 eprintln!(
@@ -657,7 +758,12 @@ async fn main() -> ExitCode {
             };
             let luks = CryptsetupLuksBackend::default();
             let key_protect = AutoKeyProtectionProvider::default();
-            let initramfs = DracutAdapter::with_paths(config_out, dracut_conf_out, skip_initramfs);
+            let initramfs = build_initramfs_adapter(
+                initramfs_choice,
+                config_out,
+                dracut_conf_out,
+                skip_initramfs,
+            );
             let hw = LinuxHardwareCollector::default();
             let lan = LinuxLanCollector {
                 ntp_servers,
@@ -668,7 +774,7 @@ async fn main() -> ExitCode {
                 &req,
                 &luks,
                 &key_protect,
-                &initramfs,
+                initramfs.as_ref(),
                 &reg,
                 &hw,
                 &lan,
@@ -775,6 +881,7 @@ async fn main() -> ExitCode {
             beacon_rotate_tokens,
             offline_bundle,
             skip_initramfs,
+            initramfs: initramfs_choice,
         } => {
             let mut bundle = match ClientConfigBundle::read_from_path(&config) {
                 Ok(b) => b,
@@ -800,13 +907,14 @@ async fn main() -> ExitCode {
                 None => RegistrationClient::Online(OnlineTokenRegistrationClient::new(http)),
             };
             let luks = CryptsetupLuksBackend::default();
-            let initramfs = DracutAdapter::with_paths(config, dracut_conf, skip_initramfs);
+            let initramfs =
+                build_initramfs_adapter(initramfs_choice, config, dracut_conf, skip_initramfs);
             let req = RotateRequest {
                 existing_admin_passphrase: admin_pass,
                 server_rotate_token: server_rotate_token.map(Zeroizing::new),
                 beacon_rotate_tokens: parse_kv_tokens(&beacon_rotate_tokens),
             };
-            match rotate_client(&mut bundle, &req, &luks, &initramfs, &reg).await {
+            match rotate_client(&mut bundle, &req, &luks, initramfs.as_ref(), &reg).await {
                 Ok(epoch) => {
                     println!("Rotated client {} to epoch {epoch}", bundle.client_id);
                     ExitCode::SUCCESS
@@ -972,6 +1080,7 @@ async fn main() -> ExitCode {
             beacon_revoke_tokens,
             offline_bundle,
             skip_initramfs,
+            initramfs: initramfs_choice,
         } => {
             let bundle = match ClientConfigBundle::read_from_path(&config) {
                 Ok(b) => b,
@@ -997,13 +1106,14 @@ async fn main() -> ExitCode {
                 None => RegistrationClient::Online(OnlineTokenRegistrationClient::new(http)),
             };
             let luks = CryptsetupLuksBackend::default();
-            let initramfs = DracutAdapter::with_paths(config, dracut_conf, skip_initramfs);
+            let initramfs =
+                build_initramfs_adapter(initramfs_choice, config, dracut_conf, skip_initramfs);
             let req = UnenrollRequest {
                 existing_admin_passphrase: admin_pass,
                 server_revoke_token: server_revoke_token.map(Zeroizing::new),
                 beacon_revoke_tokens: parse_kv_tokens(&beacon_revoke_tokens),
             };
-            match unenroll_client(&bundle, &req, &luks, &initramfs, &reg).await {
+            match unenroll_client(&bundle, &req, &luks, initramfs.as_ref(), &reg).await {
                 Ok(()) => {
                     println!("Unenrolled client {}", bundle.client_id);
                     ExitCode::SUCCESS
@@ -1169,5 +1279,182 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        Commands::Token { action } => match action {
+            TokenAction::Bind {
+                device,
+                volume_uuid,
+                config,
+                token_out,
+            } => {
+                let bundle = match ClientConfigBundle::read_from_path(&config) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("lanlock token bind: invalid config: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let admin_pass = match read_passphrase_from_env_or_prompt(
+                    "LANLOCK_ADMIN_PASSPHRASE",
+                    "Enter existing LUKS administrator passphrase: ",
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("lanlock token bind: {e}");
+                        return ExitCode::from(2);
+                    }
+                };
+                let key_protect = AutoKeyProtectionProvider::default();
+                let cfg = match lanlock_client::askpass::build_runtime_config(&bundle, &key_protect)
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("lanlock token bind: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let hw = LinuxHardwareCollector::default();
+                let lan = LinuxLanCollector {
+                    ntp_servers: bundle.network.ntp_servers.clone(),
+                    probe_timeout: Duration::from_millis(800),
+                };
+                let canary = LiveCanaryCollector::new(vec![], Duration::from_secs(2));
+                let live_key = match lanlock_client::orchestrator::run_unlock_orchestrator(
+                    &cfg,
+                    &http,
+                    &hw,
+                    &lan,
+                    &canary,
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+                {
+                    lanlock_client::orchestrator::UnlockOutcome::Unlocked { volume_keys } => {
+                        match volume_keys
+                            .into_iter()
+                            .find(|(u, _)| u.eq_ignore_ascii_case(&volume_uuid))
+                            .map(|(_, k)| k)
+                        {
+                            Some(k) => k,
+                            None => {
+                                eprintln!(
+                                    "lanlock token bind: volume {volume_uuid} not present in live unlock keys"
+                                );
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                    other => {
+                        eprintln!("lanlock token bind: live attestation failed ({other:?})");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let luks = CryptsetupLuksBackend::default();
+                match bind_luks2_lanlock_token(
+                    &device,
+                    &volume_uuid,
+                    &admin_pass,
+                    &live_key,
+                    &bundle,
+                    &config.display().to_string(),
+                    &luks,
+                ) {
+                    Ok((slot, tok)) => {
+                        let json = serde_json::to_string_pretty(&tok).unwrap_or_default();
+                        if let Err(e) = std::fs::write(&token_out, format!("{json}\n")) {
+                            eprintln!("lanlock token bind: failed writing token file: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                        println!(
+                            "Bound LUKS2 lanlock token on {device} keyslot {slot} -> {} (import via `cryptsetup token import {device} < {}`)",
+                            token_out.display(),
+                            token_out.display()
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("lanlock token bind failed: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            TokenAction::Validate { input } => {
+                let raw = match std::fs::read_to_string(&input) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("lanlock token validate: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                match validate_luks2_token_json(&raw) {
+                    Ok(tok) => {
+                        println!(
+                            "LUKS2 token VALID: type={} adapter={} client_id={} volume_uuid={} keyslots={:?}",
+                            tok.token_type,
+                            tok.lanlock.adapter,
+                            tok.lanlock.client_id,
+                            tok.lanlock.volume_uuid,
+                            tok.keyslots
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("lanlock token validate FAILED: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            TokenAction::Status { input } => {
+                let raw = match std::fs::read_to_string(&input) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("lanlock token status: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                match validate_luks2_token_json(&raw) {
+                    Ok(tok) => {
+                        println!(
+                            "type={} client_id={} volume_uuid={} share_epoch={} server_pk={}... keyslots={:?}",
+                            tok.token_type,
+                            tok.lanlock.client_id,
+                            tok.lanlock.volume_uuid,
+                            tok.lanlock.share_epoch,
+                            &tok.lanlock.server_pk_hex[..16],
+                            tok.keyslots
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("lanlock token status: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            TokenAction::Unbind { device, keyslot } => {
+                let admin_pass = match read_passphrase_from_env_or_prompt(
+                    "LANLOCK_ADMIN_PASSPHRASE",
+                    "Enter existing LUKS administrator passphrase: ",
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("lanlock token unbind: {e}");
+                        return ExitCode::from(2);
+                    }
+                };
+                let luks = CryptsetupLuksBackend::default();
+                match unbind_luks2_lanlock_token(&device, keyslot, &admin_pass, &luks) {
+                    Ok(()) => {
+                        println!(
+                            "Unbound LAN Lock token keyslot {keyslot} from {device} (manual recovery slot preserved)"
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("lanlock token unbind failed: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+        },
     }
 }

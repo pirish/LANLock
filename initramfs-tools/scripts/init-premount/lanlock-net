@@ -1,0 +1,61 @@
+#!/bin/sh
+# Debian/Ubuntu initramfs-tools init-premount script bringing up early-boot LAN networking (`FR-048`).
+PREREQ="udev"
+
+prereqs() {
+    echo "$PREREQ"
+}
+
+case "${1:-}" in
+    prereqs)
+        prereqs
+        exit 0
+        ;;
+esac
+
+if [ -r /scripts/functions ]; then
+    # shellcheck disable=SC1091
+    . /scripts/functions
+fi
+
+NET_CONF="/etc/lanlock/initramfs-net.conf"
+if [ ! -r "$NET_CONF" ]; then
+    exit 0
+fi
+
+# shellcheck disable=SC1090
+. "$NET_CONF"
+
+LANLOCK_IFACE="${LANLOCK_IFACE:-}"
+LANLOCK_NET_MODE="${LANLOCK_NET_MODE:-dhcp}"
+if [ -z "$LANLOCK_IFACE" ]; then
+    exit 0
+fi
+
+ip link set dev "$LANLOCK_IFACE" up 2>/dev/null || true
+
+if [ "$LANLOCK_NET_MODE" = "static" ] && [ -n "${LANLOCK_STATIC_CIDR:-}" ]; then
+    ip addr replace "$LANLOCK_STATIC_CIDR" dev "$LANLOCK_IFACE" 2>/dev/null || true
+    if [ -n "${LANLOCK_STATIC_GATEWAY:-}" ]; then
+        ip route replace default via "$LANLOCK_STATIC_GATEWAY" dev "$LANLOCK_IFACE" 2>/dev/null || true
+    fi
+    if [ -n "${LANLOCK_STATIC_DNS:-}" ]; then
+        : > /etc/resolv.conf
+        for ns in $LANLOCK_STATIC_DNS; do
+            printf 'nameserver %s\n' "$ns" >> /etc/resolv.conf
+        done
+    fi
+else
+    # DHCP via initramfs-tools ipconfig/configure_networking (fails softly to console fallback)
+    if command -v ipconfig >/dev/null 2>&1; then
+        ipconfig -t 20 ":::::${LANLOCK_IFACE}:dhcp" >/dev/null 2>&1 || true
+        if [ -r "/run/net-${LANLOCK_IFACE}.conf" ]; then
+            # shellcheck disable=SC1090
+            . "/run/net-${LANLOCK_IFACE}.conf"
+            if [ -n "${IPV4DNS0:-}" ]; then
+                printf 'nameserver %s\n' "$IPV4DNS0" > /etc/resolv.conf
+            fi
+        fi
+    fi
+fi
+exit 0

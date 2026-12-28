@@ -50,19 +50,49 @@ jobs:
 
       - name: Python Ruff lint & format check
         run: |
-          ruff check anaconda/ interop/ .github/scripts/
-          ruff format --check anaconda/ interop/ .github/scripts/
+          ruff check anaconda/ esp32/ interop/ .github/scripts/
+          ruff format --check anaconda/ esp32/ interop/ .github/scripts/
 
       - name: ShellCheck & Bash syntax check
         run: |
           shellcheck -x \
             dracut/90lanlock/module-setup.sh \
             deploy/pi-zero/install-pi-zero.sh \
-            deploy/anaconda/build-updates-img.sh
+            deploy/anaconda/build-updates-img.sh \
+            esp32/flash_and_provision.sh \
+            initramfs-tools/hooks/lanlock \
+            initramfs-tools/scripts/init-premount/lanlock-net \
+            initramfs-tools/scripts/local-bottom/lanlock-cleanup \
+            initramfs-tools/lib/lanlock-keyscript \
+            mkinitcpio/install/lanlock \
+            mkinitcpio/hooks/lanlock \
+            mkinitcpio/install/sd-lanlock \
+            adapters/clevis/clevis-encrypt-lanlock \
+            adapters/clevis/clevis-decrypt-lanlock \
+            adapters/clevis/clevis-luks-lanlock-setup.sh
           bash -n \
             dracut/90lanlock/module-setup.sh \
             deploy/pi-zero/install-pi-zero.sh \
-            deploy/anaconda/build-updates-img.sh
+            deploy/anaconda/build-updates-img.sh \
+            esp32/flash_and_provision.sh \
+            mkinitcpio/install/lanlock \
+            mkinitcpio/install/sd-lanlock \
+            adapters/clevis/clevis-luks-lanlock-setup.sh
+          for s in \
+            initramfs-tools/hooks/lanlock \
+            initramfs-tools/scripts/init-premount/lanlock-net \
+            initramfs-tools/scripts/local-bottom/lanlock-cleanup \
+            initramfs-tools/lib/lanlock-keyscript \
+            mkinitcpio/hooks/lanlock \
+            adapters/clevis/clevis-encrypt-lanlock \
+            adapters/clevis/clevis-decrypt-lanlock; do
+            sh -n "$s"
+          done
+
+      - name: Verify C99 libcryptsetup token plugin mock build
+        run: |
+          make -C adapters/systemd-cryptsetup mock
+          make -C adapters/systemd-cryptsetup clean
 
       - name: Validate XML (Glade & D-Bus policy) and TOML files
         run: |
@@ -118,6 +148,9 @@ jobs:
         env:
           PYTHONPATH: anaconda
         run: python3 -m unittest discover -s anaconda/tests -v
+
+      - name: Run ESP32 MicroPython companion unit tests
+        run: python3 -m unittest discover -s esp32/tests -v
 
       - name: Verify SemVer calculator logic
         run: |

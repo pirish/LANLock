@@ -1,0 +1,32 @@
+#!/bin/sh
+# Clevis `lanlock` encryption pin (`FR-049`, `FR-050`, `U1`).
+# Usage: clevis-encrypt-lanlock '{"config":"/etc/lanlock/client.json","volume":"<uuid>"}' < pt > jwe
+# Delegates RFC 7516 compact A256GCM JWE + split-secret KEK wrapping strictly to `lanlock-client`.
+set -eu
+
+LANLOCK_BIN="${LANLOCK_CLIENT_BIN:-/usr/bin/lanlock-client}"
+
+if [ "${1:-}" = "--summary" ]; then
+    echo "Encrypts using LAN Lock split-secret environmental attestation (requires off-site beacon)"
+    exit 0
+fi
+
+CFG_JSON="${1:-}"
+if [ -z "$CFG_JSON" ]; then
+    echo "Usage: clevis-encrypt-lanlock '{\"config\":\"/etc/lanlock/client.json\",\"volume\":\"<uuid>\"}'" >&2
+    exit 2
+fi
+
+# Extract non-secret JSON fields cleanly using POSIX sed (zero python/jq runtime dependency)
+CFG_PATH="$(printf '%s' "$CFG_JSON" | sed -n 's/.*"config"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+VOL_UUID="$(printf '%s' "$CFG_JSON" | sed -n 's/.*"volume"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+
+if [ -z "$CFG_PATH" ]; then
+    CFG_PATH="/etc/lanlock/client.json"
+fi
+if [ -z "$VOL_UUID" ]; then
+    echo "clevis-encrypt-lanlock: missing required 'volume' field in pin config JSON" >&2
+    exit 2
+fi
+
+exec "$LANLOCK_BIN" clevis-encrypt --config "$CFG_PATH" --volume "$VOL_UUID"

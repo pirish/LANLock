@@ -1,0 +1,47 @@
+#!/bin/sh
+# Debian/Ubuntu initramfs-tools hook for LAN Lock (`FR-048`, `SC-020`).
+# Automatically invoked by `update-initramfs -u` on kernel upgrades.
+PREREQ="cryptroot"
+
+prereqs() {
+    echo "$PREREQ"
+}
+
+case "${1:-}" in
+    prereqs)
+        prereqs
+        exit 0
+        ;;
+esac
+
+if [ -r /usr/share/initramfs-tools/hook-functions ]; then
+    # shellcheck disable=SC1091
+    . /usr/share/initramfs-tools/hook-functions
+fi
+
+if [ ! -x /usr/bin/lanlock-client ] || [ ! -r /etc/lanlock/client.json ]; then
+    exit 0
+fi
+
+copy_exec /usr/bin/lanlock-client /usr/bin
+mkdir -p "${DESTDIR}/etc/lanlock" "${DESTDIR}/usr/lib/lanlock"
+cp -p /etc/lanlock/client.json "${DESTDIR}/etc/lanlock/client.json"
+chmod 0644 "${DESTDIR}/etc/lanlock/client.json"
+
+if [ -r /etc/lanlock/initramfs-net.conf ]; then
+    cp -p /etc/lanlock/initramfs-net.conf "${DESTDIR}/etc/lanlock/initramfs-net.conf"
+    chmod 0644 "${DESTDIR}/etc/lanlock/initramfs-net.conf"
+fi
+
+if [ -x /usr/lib/lanlock/lanlock-keyscript ]; then
+    copy_exec /usr/lib/lanlock/lanlock-keyscript /usr/lib/lanlock
+fi
+
+# Minimal TLS CA roots & DNS resolver config for off-site HTTPS beacons
+if [ -r /etc/ssl/certs/ca-certificates.crt ]; then
+    mkdir -p "${DESTDIR}/etc/ssl/certs"
+    cp -p /etc/ssl/certs/ca-certificates.crt "${DESTDIR}/etc/ssl/certs/ca-certificates.crt"
+fi
+if [ -r /etc/nsswitch.conf ]; then
+    cp -p /etc/nsswitch.conf "${DESTDIR}/etc/nsswitch.conf"
+fi

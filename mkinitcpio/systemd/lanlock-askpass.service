@@ -1,0 +1,17 @@
+[Unit]
+Description=LAN Lock Early-Boot Attested LUKS Unlock Agent (Arch sd-encrypt)
+DefaultDependencies=no
+After=systemd-networkd-wait-online.service network-online.target systemd-udevd.service
+Wants=network-online.target
+Before=cryptsetup.target initrd-switch-root.target
+Conflicts=initrd-switch-root.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/lanlock-client askpass --config /etc/lanlock/client.json --ask-dir /run/systemd/ask-password
+KillMode=control-group
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=cryptsetup.target

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Clevis `lanlock` decryption pin (`FR-049`, `FR-050`, `U1`).
+# Reads RFC 7516 compact JWE on stdin and delegates split-secret attestation, KEK unwrap,
+# and verified opt-in duress enforcement strictly to `lanlock-client clevis-decrypt`.
+set -eu
+
+LANLOCK_BIN="${LANLOCK_CLIENT_BIN:-/usr/bin/lanlock-client}"
+CFG_PATH="${LANLOCK_CONFIG:-/etc/lanlock/client.json}"
+
+exec "$LANLOCK_BIN" clevis-decrypt --config "$CFG_PATH"

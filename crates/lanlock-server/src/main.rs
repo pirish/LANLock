@@ -26,6 +26,10 @@ use lanlock_server::{
         export_encrypted_backup_from_dir, restore_encrypted_backup_to_dir,
         verify_encrypted_backup_bytes, RestoreOptions,
     },
+    esp32::{
+        export_esp32_bundle_bytes, import_esp32_bundle_into_store, verify_esp32_bundle_bytes,
+        write_esp32_bundle_file, DEFAULT_ESP32_KDF_ITERATIONS,
+    },
     spawn_server, spawn_server_webui_https,
     watchdog_client::spawn_watchdog_heartbeat_loop,
     ServerRuntimeState,
@@ -148,6 +152,35 @@ enum ServerCommand {
         enroll_token_env: Option<String>,
         #[arg(long)]
         policy_id: Option<uuid::Uuid>,
+    },
+    /// Export an encrypted `LANLOCK_ESP32_V1` companion bundle for ESP32 USB/serial provisioning (`FR-046`).
+    Esp32Export {
+        #[arg(long, default_value = "/var/lib/lanlock-server")]
+        data_dir: PathBuf,
+        #[arg(long = "out")]
+        output: PathBuf,
+        #[arg(long = "client-id")]
+        client_ids: Vec<uuid::Uuid>,
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        #[arg(long, default_value_t = DEFAULT_ESP32_KDF_ITERATIONS)]
+        kdf_iterations: u32,
+    },
+    /// Non-destructive dry-run verification of an encrypted `LANLOCK_ESP32_V1` companion bundle (`FR-046`).
+    Esp32Verify {
+        #[arg(long = "in")]
+        input: PathBuf,
+        #[arg(long)]
+        passphrase_env: Option<String>,
+    },
+    /// Verify and import an encrypted `LANLOCK_ESP32_V1` companion bundle into a server store (`FR-046`).
+    Esp32Import {
+        #[arg(long, default_value = "/var/lib/lanlock-server")]
+        data_dir: PathBuf,
+        #[arg(long = "in")]
+        input: PathBuf,
+        #[arg(long)]
+        passphrase_env: Option<String>,
     },
 }
 
@@ -655,6 +688,160 @@ async fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("lanlock-server descriptor failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        ServerCommand::Esp32Export {
+            data_dir,
+            output,
+            client_ids,
+            passphrase_env,
+            kdf_iterations,
+        } => {
+            let loaded = match load_appliance(&data_dir) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("lanlock-server esp32-export: failed loading appliance: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let pass = match read_secret(
+                passphrase_env.as_deref(),
+                "Enter ESP32 companion bundle passphrase (>= 12 chars): ",
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("lanlock-server esp32-export: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let filter = if client_ids.is_empty() {
+                None
+            } else {
+                Some(client_ids.as_slice())
+            };
+            let store = match SqliteServerStore::open(&loaded.paths.db_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("lanlock-server esp32-export: failed opening store: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match export_esp32_bundle_bytes(
+                &loaded.meta.server_id,
+                &loaded.server_sk,
+                &loaded.storage_key,
+                &store,
+                &pass,
+                filter,
+                kdf_iterations,
+            )
+            .and_then(|bytes| {
+                write_esp32_bundle_file(&output, &bytes)?;
+                Ok(bytes.len())
+            }) {
+                Ok(len) => {
+                    println!(
+                        "Exported encrypted LANLOCK_ESP32_V1 bundle ({len} bytes) to {}",
+                        output.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("lanlock-server esp32-export FAILED: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        ServerCommand::Esp32Verify {
+            input,
+            passphrase_env,
+        } => {
+            let pass = match read_secret(
+                passphrase_env.as_deref(),
+                "Enter ESP32 companion bundle passphrase: ",
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("lanlock-server esp32-verify: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let raw = match std::fs::read(&input) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("lanlock-server esp32-verify: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match verify_esp32_bundle_bytes(&raw, &pass) {
+                Ok(s) => {
+                    println!(
+                        "ESP32 bundle OK: server_id={} pk={} clients={} beacons={} kdf_iters={}",
+                        s.server_id,
+                        s.server_ed25519_pk_hex,
+                        s.client_count,
+                        s.beacon_count,
+                        s.kdf_iterations
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("lanlock-server esp32-verify FAILED: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        ServerCommand::Esp32Import {
+            data_dir,
+            input,
+            passphrase_env,
+        } => {
+            let loaded = match load_appliance(&data_dir) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("lanlock-server esp32-import: failed loading appliance: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let pass = match read_secret(
+                passphrase_env.as_deref(),
+                "Enter ESP32 companion bundle passphrase: ",
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("lanlock-server esp32-import: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let raw = match std::fs::read(&input) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("lanlock-server esp32-import: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let store = match SqliteServerStore::open(&loaded.paths.db_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("lanlock-server esp32-import: failed opening store: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match import_esp32_bundle_into_store(&raw, &pass, &loaded.storage_key, &store) {
+                Ok(s) => {
+                    println!(
+                        "Imported ESP32 bundle '{}' ({} clients, {} beacons) into {}",
+                        s.server_id,
+                        s.client_count,
+                        s.beacon_count,
+                        data_dir.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("lanlock-server esp32-import FAILED: {e}");
                     ExitCode::FAILURE
                 }
             }

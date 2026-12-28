@@ -25,6 +25,9 @@ venv/
 *.luks.hdr
 *.llbak
 *.llbg
+*.llesp32
+*.o
+*.so
 lanlock-anaconda-updates.img
 *.log
 .env*
@@ -36,3 +39,7 @@ Thumbs.db
 *.swp
 .vscode/
 .idea/
+
+# Keep distro initramfs keyscript tracked even if a user's global gitignore ignores `lib/`
+!initramfs-tools/lib/
+!initramfs-tools/lib/lanlock-keyscript
