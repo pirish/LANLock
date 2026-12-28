@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 use crate::{
     audit::AuditEvent,
     model::{
-        AttestationPolicy, BeaconClientRecord, ClientIdentity, LocalSecretShare,
+        AttestationPolicy, BeaconClientRecord, ClientIdentity, LocalSecretShare, PanicStateRecord,
         RegisteredBeaconRelay, RemoteBeaconShare,
     },
 };
@@ -95,6 +95,7 @@ pub trait ServerStore: Send + Sync {
 
     fn upsert_client(&self, client: ClientIdentity) -> Result<(), StoreError>;
     fn get_client(&self, client_id: &Uuid) -> Result<Option<ClientIdentity>, StoreError>;
+    fn list_clients(&self) -> Result<Vec<ClientIdentity>, StoreError>;
 
     fn put_local_share(&self, share: LocalSecretShare) -> Result<(), StoreError>;
     fn get_local_share(&self, client_id: &Uuid) -> Result<Option<LocalSecretShare>, StoreError>;
@@ -107,7 +108,41 @@ pub trait ServerStore: Send + Sync {
     ) -> Result<Option<RegisteredBeaconRelay>, StoreError>;
     fn list_beacon_relays(&self) -> Result<Vec<RegisteredBeaconRelay>, StoreError>;
 
+    fn upsert_panic_state(&self, record: PanicStateRecord) -> Result<(), StoreError>;
+    fn get_panic_state(&self, scope_key: &str) -> Result<Option<PanicStateRecord>, StoreError>;
+    fn list_panic_states(&self) -> Result<Vec<PanicStateRecord>, StoreError>;
+
     fn append_audit(&self, event: &AuditEvent) -> Result<(), StoreError>;
+    fn list_audits(&self) -> Result<Vec<AuditEvent>, StoreError>;
+}
+
+/// Find the highest-specificity armed panic record matching `(client_id, client_group)`:
+/// `Client` > `Group` > `Global`.
+pub fn active_panic_for_client(
+    records: &[PanicStateRecord],
+    client_id: &Uuid,
+    client_group: Option<&str>,
+) -> Option<PanicStateRecord> {
+    let mut matched: Option<PanicStateRecord> = None;
+    for rec in records {
+        if !rec.armed || !rec.scope.matches_client(client_id, client_group) {
+            continue;
+        }
+        let rank = match rec.scope {
+            crate::model::PanicScope::Client { .. } => 3,
+            crate::model::PanicScope::Group { .. } => 2,
+            crate::model::PanicScope::Global => 1,
+        };
+        let cur_rank = matched.as_ref().map_or(0, |m| match m.scope {
+            crate::model::PanicScope::Client { .. } => 3,
+            crate::model::PanicScope::Group { .. } => 2,
+            crate::model::PanicScope::Global => 1,
+        });
+        if rank > cur_rank {
+            matched = Some(rec.clone());
+        }
+    }
+    matched
 }
 
 #[derive(Default)]
@@ -116,6 +151,7 @@ struct InMemoryServerInner {
     clients: HashMap<Uuid, ClientIdentity>,
     shares: HashMap<Uuid, LocalSecretShare>,
     relays: HashMap<String, RegisteredBeaconRelay>,
+    panics: HashMap<String, PanicStateRecord>,
     audits: Vec<AuditEvent>,
 }
 
@@ -159,6 +195,17 @@ impl ServerStore for InMemoryServerStore {
 
     fn get_client(&self, client_id: &Uuid) -> Result<Option<ClientIdentity>, StoreError> {
         Ok(self.inner.lock().unwrap().clients.get(client_id).cloned())
+    }
+
+    fn list_clients(&self) -> Result<Vec<ClientIdentity>, StoreError> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .clients
+            .values()
+            .cloned()
+            .collect())
     }
 
     fn put_local_share(&self, share: LocalSecretShare) -> Result<(), StoreError> {
@@ -206,9 +253,37 @@ impl ServerStore for InMemoryServerStore {
             .collect())
     }
 
+    fn upsert_panic_state(&self, record: PanicStateRecord) -> Result<(), StoreError> {
+        self.inner
+            .lock()
+            .unwrap()
+            .panics
+            .insert(record.scope_key.clone(), record);
+        Ok(())
+    }
+
+    fn get_panic_state(&self, scope_key: &str) -> Result<Option<PanicStateRecord>, StoreError> {
+        Ok(self.inner.lock().unwrap().panics.get(scope_key).cloned())
+    }
+
+    fn list_panic_states(&self) -> Result<Vec<PanicStateRecord>, StoreError> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .panics
+            .values()
+            .cloned()
+            .collect())
+    }
+
     fn append_audit(&self, event: &AuditEvent) -> Result<(), StoreError> {
         self.inner.lock().unwrap().audits.push(event.clone());
         Ok(())
+    }
+
+    fn list_audits(&self) -> Result<Vec<AuditEvent>, StoreError> {
+        Ok(self.inner.lock().unwrap().audits.clone())
     }
 }
 
@@ -246,6 +321,10 @@ impl SqliteServerStore {
             );
             CREATE TABLE IF NOT EXISTS beacon_relays (
                 beacon_id TEXT PRIMARY KEY,
+                json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS panic_states (
+                scope_key TEXT PRIMARY KEY,
                 json TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS audit_events (
@@ -308,6 +387,17 @@ impl ServerStore for SqliteServerStore {
         raw.map(|s| serde_json::from_str(&s))
             .transpose()
             .map_err(Into::into)
+    }
+
+    fn list_clients(&self) -> Result<Vec<ClientIdentity>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT json FROM clients")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
     }
 
     fn put_local_share(&self, share: LocalSecretShare) -> Result<(), StoreError> {
@@ -400,6 +490,42 @@ impl ServerStore for SqliteServerStore {
         Ok(out)
     }
 
+    fn upsert_panic_state(&self, record: PanicStateRecord) -> Result<(), StoreError> {
+        let json = serde_json::to_string(&record)?;
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO panic_states (scope_key, json) VALUES (?1, ?2)",
+            params![record.scope_key, json],
+        )?;
+        Ok(())
+    }
+
+    fn get_panic_state(&self, scope_key: &str) -> Result<Option<PanicStateRecord>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT json FROM panic_states WHERE scope_key = ?1",
+                params![scope_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    fn list_panic_states(&self) -> Result<Vec<PanicStateRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT json FROM panic_states")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
     fn append_audit(&self, event: &AuditEvent) -> Result<(), StoreError> {
         let json = serde_json::to_string(event)?;
         self.conn.lock().unwrap().execute(
@@ -408,6 +534,17 @@ impl ServerStore for SqliteServerStore {
         )?;
         Ok(())
     }
+
+    fn list_audits(&self) -> Result<Vec<AuditEvent>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT json FROM audit_events ORDER BY rowid ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
 }
 
 // ---------- Beacon StateStore ----------
@@ -415,17 +552,25 @@ impl ServerStore for SqliteServerStore {
 pub trait BeaconStore: Send + Sync {
     fn upsert_client(&self, record: BeaconClientRecord) -> Result<(), StoreError>;
     fn get_client(&self, client_id: &Uuid) -> Result<Option<BeaconClientRecord>, StoreError>;
+    fn list_clients(&self) -> Result<Vec<BeaconClientRecord>, StoreError>;
 
     fn put_remote_share(&self, share: RemoteBeaconShare) -> Result<(), StoreError>;
     fn get_remote_share(&self, client_id: &Uuid) -> Result<Option<RemoteBeaconShare>, StoreError>;
+    fn delete_remote_share(&self, client_id: &Uuid) -> Result<(), StoreError>;
+
+    fn upsert_panic_state(&self, record: PanicStateRecord) -> Result<(), StoreError>;
+    fn get_panic_state(&self, scope_key: &str) -> Result<Option<PanicStateRecord>, StoreError>;
+    fn list_panic_states(&self) -> Result<Vec<PanicStateRecord>, StoreError>;
 
     fn append_audit(&self, event: &AuditEvent) -> Result<(), StoreError>;
+    fn list_audits(&self) -> Result<Vec<AuditEvent>, StoreError>;
 }
 
 #[derive(Default)]
 struct InMemoryBeaconInner {
     clients: HashMap<Uuid, BeaconClientRecord>,
     shares: HashMap<Uuid, RemoteBeaconShare>,
+    panics: HashMap<String, PanicStateRecord>,
     audits: Vec<AuditEvent>,
 }
 
@@ -458,6 +603,17 @@ impl BeaconStore for InMemoryBeaconStore {
         Ok(self.inner.lock().unwrap().clients.get(client_id).cloned())
     }
 
+    fn list_clients(&self) -> Result<Vec<BeaconClientRecord>, StoreError> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .clients
+            .values()
+            .cloned()
+            .collect())
+    }
+
     fn put_remote_share(&self, share: RemoteBeaconShare) -> Result<(), StoreError> {
         self.inner
             .lock()
@@ -471,9 +627,42 @@ impl BeaconStore for InMemoryBeaconStore {
         Ok(self.inner.lock().unwrap().shares.get(client_id).cloned())
     }
 
+    fn delete_remote_share(&self, client_id: &Uuid) -> Result<(), StoreError> {
+        self.inner.lock().unwrap().shares.remove(client_id);
+        Ok(())
+    }
+
+    fn upsert_panic_state(&self, record: PanicStateRecord) -> Result<(), StoreError> {
+        self.inner
+            .lock()
+            .unwrap()
+            .panics
+            .insert(record.scope_key.clone(), record);
+        Ok(())
+    }
+
+    fn get_panic_state(&self, scope_key: &str) -> Result<Option<PanicStateRecord>, StoreError> {
+        Ok(self.inner.lock().unwrap().panics.get(scope_key).cloned())
+    }
+
+    fn list_panic_states(&self) -> Result<Vec<PanicStateRecord>, StoreError> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .panics
+            .values()
+            .cloned()
+            .collect())
+    }
+
     fn append_audit(&self, event: &AuditEvent) -> Result<(), StoreError> {
         self.inner.lock().unwrap().audits.push(event.clone());
         Ok(())
+    }
+
+    fn list_audits(&self) -> Result<Vec<AuditEvent>, StoreError> {
+        Ok(self.inner.lock().unwrap().audits.clone())
     }
 }
 
@@ -501,6 +690,10 @@ impl SqliteBeaconStore {
             );
             CREATE TABLE IF NOT EXISTS remote_shares (
                 client_id TEXT PRIMARY KEY,
+                json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS panic_states (
+                scope_key TEXT PRIMARY KEY,
                 json TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS audit_events (
@@ -540,6 +733,17 @@ impl BeaconStore for SqliteBeaconStore {
             .map_err(Into::into)
     }
 
+    fn list_clients(&self) -> Result<Vec<BeaconClientRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT json FROM beacon_clients")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
     fn put_remote_share(&self, share: RemoteBeaconShare) -> Result<(), StoreError> {
         let json = serde_json::to_string(&share)?;
         self.conn.lock().unwrap().execute(
@@ -565,6 +769,50 @@ impl BeaconStore for SqliteBeaconStore {
             .map_err(Into::into)
     }
 
+    fn delete_remote_share(&self, client_id: &Uuid) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "DELETE FROM remote_shares WHERE client_id = ?1",
+            params![client_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    fn upsert_panic_state(&self, record: PanicStateRecord) -> Result<(), StoreError> {
+        let json = serde_json::to_string(&record)?;
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO panic_states (scope_key, json) VALUES (?1, ?2)",
+            params![record.scope_key, json],
+        )?;
+        Ok(())
+    }
+
+    fn get_panic_state(&self, scope_key: &str) -> Result<Option<PanicStateRecord>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT json FROM panic_states WHERE scope_key = ?1",
+                params![scope_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    fn list_panic_states(&self) -> Result<Vec<PanicStateRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT json FROM panic_states")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
     fn append_audit(&self, event: &AuditEvent) -> Result<(), StoreError> {
         let json = serde_json::to_string(event)?;
         self.conn.lock().unwrap().execute(
@@ -572,5 +820,16 @@ impl BeaconStore for SqliteBeaconStore {
             params![event.event_id.to_string(), json],
         )?;
         Ok(())
+    }
+
+    fn list_audits(&self) -> Result<Vec<AuditEvent>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT json FROM audit_events ORDER BY rowid ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
     }
 }

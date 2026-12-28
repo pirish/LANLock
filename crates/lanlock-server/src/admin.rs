@@ -4,17 +4,18 @@ use axum::{
     body::Bytes,
     extract::State,
     http::{header, HeaderMap, StatusCode},
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use chrono::Utc;
 use lanlock_core::{
     audit::{AuditComponent, AuditEvent, AuditOutcome},
     model::{
-        AttestationPolicy, ClientIdentity, ClientStatus, ExpectedHardwareProfile, LocalSecretShare,
-        RegisteredBeaconRelay,
+        AttestationPolicy, ClientIdentity, ClientStatus, DuressAction, DuressMode,
+        ExpectedHardwareProfile, LocalSecretShare, PanicScope, PanicStateRecord, PolicyVerdict,
+        PostDuressAction, RegisteredBeaconRelay,
     },
-    store::encrypt_share_at_rest,
+    store::{active_panic_for_client, encrypt_share_at_rest},
     tokens::TokenScope,
 };
 use lanlock_proto::{crypto::Secret32, error::ReasonCode};
@@ -34,6 +35,8 @@ pub struct BeaconRelayEnrollEntry {
 pub struct ServerEnrollRequest {
     pub client_id: Uuid,
     pub display_name: String,
+    #[serde(default)]
+    pub client_group: Option<String>,
     pub client_ed25519_pk_hex: String,
     pub expected_hardware: ExpectedHardwareProfile,
     pub policy_id: Option<Uuid>,
@@ -147,6 +150,7 @@ async fn enroll_handler(
         .upsert_client(ClientIdentity {
             client_id: req.client_id,
             display_name: req.display_name,
+            client_group: req.client_group,
             client_ed25519_pk: client_pk,
             tpm_ak_pk: None,
             expected_hardware: req.expected_hardware,
@@ -154,6 +158,8 @@ async fn enroll_handler(
             status: ClientStatus::Active,
             strike_count: 0,
             locked_out_at_monotonic_ms: None,
+            soft_fail_count: 0,
+            last_soft_fail_monotonic_ms: None,
             share_epoch: req.share_epoch,
             duress_panic_armed: false,
             created_at_utc: now.clone(),
@@ -297,11 +303,427 @@ async fn revoke_handler(
     }))
 }
 
+#[derive(Deserialize)]
+pub struct PanicControlRequest {
+    pub scope: PanicScope,
+    pub reason: String,
+    #[serde(default = "default_triggered_by")]
+    pub triggered_by: String,
+}
+
+fn default_triggered_by() -> String {
+    "admin-cli".to_string()
+}
+
+#[derive(Serialize)]
+pub struct PanicControlResponse {
+    pub status: &'static str,
+    pub scope_key: String,
+    pub affected_clients: usize,
+}
+
+#[derive(Deserialize)]
+pub struct ReauthorizeRequest {
+    pub client_id: Uuid,
+    #[serde(default = "default_triggered_by")]
+    pub triggered_by: String,
+}
+
+#[derive(Serialize)]
+pub struct ReauthorizeResponse {
+    pub status: &'static str,
+    pub client_id: Uuid,
+    pub client_status: ClientStatus,
+}
+
+#[derive(Deserialize)]
+pub struct DuressPolicyUpdateRequest {
+    pub client_id: Uuid,
+    #[serde(default)]
+    pub client_group: Option<String>,
+    pub duress_mode: DuressMode,
+    #[serde(default)]
+    pub trigger_on_hostile_indicator: bool,
+    #[serde(default = "default_true")]
+    pub trigger_on_admin_panic: bool,
+    #[serde(default)]
+    pub trigger_on_deadman_escalation: bool,
+    #[serde(default)]
+    pub post_duress_action: Option<PostDuressAction>,
+    #[serde(default)]
+    pub soft_fail_lockout_threshold: Option<u32>,
+    #[serde(default)]
+    pub soft_fail_dedup_window_secs: Option<u32>,
+    #[serde(default)]
+    pub breakglass_confirmed: bool,
+    #[serde(default)]
+    pub double_confirmation_phrase: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize)]
+pub struct AuditExportResponse {
+    pub node_ed25519_pk_hex: String,
+    pub event_count: usize,
+    pub events: Vec<AuditEvent>,
+}
+
+async fn panic_arm_handler(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<PanicControlResponse>, StatusCode> {
+    let bearer = extract_bearer(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    if !state.token_store.consume(bearer, TokenScope::PanicAdmin) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let req: PanicControlRequest =
+        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    let scope_key = req.scope.scope_key();
+    let now = Utc::now().to_rfc3339();
+    state
+        .store
+        .upsert_panic_state(PanicStateRecord {
+            scope_key: scope_key.clone(),
+            scope: req.scope.clone(),
+            armed: true,
+            reason: req.reason,
+            armed_at_utc: now.clone(),
+            cleared_at_utc: None,
+            triggered_by: req.triggered_by,
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let clients = state
+        .store
+        .list_clients()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut affected = 0usize;
+    for mut c in clients {
+        if !req
+            .scope
+            .matches_client(&c.client_id, c.client_group.as_deref())
+        {
+            continue;
+        }
+        affected += 1;
+        if c.status != ClientStatus::Revoked {
+            let policy = state
+                .store
+                .get_policy(&c.policy_id)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if policy.duress_config.effective_mode() != DuressMode::FailClosedOnly {
+                c.status = ClientStatus::DuressArmed;
+                c.duress_panic_armed = true;
+            }
+            c.updated_at_utc = now.clone();
+            let _ = state.store.upsert_client(c);
+        }
+    }
+
+    let mut ev = AuditEvent::new(
+        AuditComponent::LanLockServer,
+        match req.scope {
+            PanicScope::Client { client_id } => Some(client_id),
+            _ => None,
+        },
+        AuditOutcome::PanicArmed,
+        ReasonCode::AdminPanicActive.as_u16(),
+        state.monotonic_ms(),
+    );
+    ev.verdict = Some(PolicyVerdict::Duress);
+    ev.trigger_source = Some(format!("admin_panic:{scope_key}"));
+    state.record_audit(ev);
+
+    Ok(Json(PanicControlResponse {
+        status: "panic_armed",
+        scope_key,
+        affected_clients: affected,
+    }))
+}
+
+async fn panic_clear_handler(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<PanicControlResponse>, StatusCode> {
+    let bearer = extract_bearer(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    if !state.token_store.consume(bearer, TokenScope::PanicAdmin) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let req: PanicControlRequest =
+        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    let scope_key = req.scope.scope_key();
+    let now = Utc::now().to_rfc3339();
+    let existing = state
+        .store
+        .get_panic_state(&scope_key)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state
+        .store
+        .upsert_panic_state(PanicStateRecord {
+            scope_key: scope_key.clone(),
+            scope: req.scope.clone(),
+            armed: false,
+            reason: req.reason,
+            armed_at_utc: existing
+                .map(|e| e.armed_at_utc)
+                .unwrap_or_else(|| now.clone()),
+            cleared_at_utc: Some(now.clone()),
+            triggered_by: req.triggered_by,
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    // US3 AS2: Affected non-revoked clients transition to non-destructive `LockedOut`
+    // until explicitly re-authorized via `/v1/admin/clients/reauthorize`.
+    let clients = state
+        .store
+        .list_clients()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let now_ms = state.monotonic_ms();
+    let mut suspended = 0usize;
+    for mut c in clients {
+        if !req
+            .scope
+            .matches_client(&c.client_id, c.client_group.as_deref())
+        {
+            continue;
+        }
+        if c.status != ClientStatus::Revoked {
+            c.duress_panic_armed = false;
+            c.status = ClientStatus::LockedOut;
+            c.locked_out_at_monotonic_ms = Some(now_ms);
+            c.updated_at_utc = now.clone();
+            let _ = state.store.upsert_client(c);
+            suspended += 1;
+        }
+    }
+
+    let mut ev = AuditEvent::new(
+        AuditComponent::LanLockServer,
+        match req.scope {
+            PanicScope::Client { client_id } => Some(client_id),
+            _ => None,
+        },
+        AuditOutcome::PanicCleared,
+        ReasonCode::Ok.as_u16(),
+        now_ms,
+    );
+    ev.verdict = Some(PolicyVerdict::Lockout);
+    ev.trigger_source = Some(format!("admin_panic_clear:{scope_key}"));
+    state.record_audit(ev);
+
+    Ok(Json(PanicControlResponse {
+        status: "panic_cleared",
+        scope_key,
+        affected_clients: suspended,
+    }))
+}
+
+async fn reauthorize_handler(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<ReauthorizeResponse>, StatusCode> {
+    let bearer = extract_bearer(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    if !state.token_store.consume(bearer, TokenScope::PanicAdmin) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let req: ReauthorizeRequest =
+        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    let mut client = state
+        .store
+        .get_client(&req.client_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    if client.status == ClientStatus::Revoked {
+        return Err(StatusCode::CONFLICT);
+    }
+
+    let panics = state
+        .store
+        .list_panic_states()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if active_panic_for_client(&panics, &client.client_id, client.client_group.as_deref()).is_some()
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+
+    let policy = state
+        .store
+        .get_policy(&client.policy_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .unwrap_or_default();
+
+    let new_status = if policy.duress_config.effective_mode() != DuressMode::FailClosedOnly {
+        ClientStatus::DuressArmed
+    } else {
+        ClientStatus::Active
+    };
+    client.status = new_status;
+    client.duress_panic_armed = false;
+    client.strike_count = 0;
+    client.soft_fail_count = 0;
+    client.last_soft_fail_monotonic_ms = None;
+    client.locked_out_at_monotonic_ms = None;
+    client.updated_at_utc = Utc::now().to_rfc3339();
+    state
+        .store
+        .upsert_client(client)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let mut ev = AuditEvent::new(
+        AuditComponent::LanLockServer,
+        Some(req.client_id),
+        AuditOutcome::ClientReauthorized,
+        ReasonCode::Ok.as_u16(),
+        state.monotonic_ms(),
+    );
+    ev.verdict = Some(PolicyVerdict::Allow);
+    ev.trigger_source = Some(format!("reauthorize:{}", req.triggered_by));
+    state.record_audit(ev);
+
+    Ok(Json(ReauthorizeResponse {
+        status: "reauthorized",
+        client_id: req.client_id,
+        client_status: new_status,
+    }))
+}
+
+async fn duress_policy_handler(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<AdminAckResponse>, StatusCode> {
+    let bearer = extract_bearer(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    if !state.token_store.consume(bearer, TokenScope::PolicyAdmin) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let req: DuressPolicyUpdateRequest =
+        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    if req.soft_fail_lockout_threshold == Some(0) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Some(expected_phrase) = req.duress_mode.confirmation_phrase() {
+        if !req.breakglass_confirmed
+            || req.double_confirmation_phrase.as_deref() != Some(expected_phrase)
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+
+    let mut client = state
+        .store
+        .get_client(&req.client_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let mut policy = state
+        .store
+        .get_policy(&client.policy_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    if let Some(group) = req.client_group {
+        client.client_group = Some(group);
+    }
+
+    let now = Utc::now().to_rfc3339();
+    policy.soft_fail_lockout_threshold = req.soft_fail_lockout_threshold;
+    if let Some(win) = req.soft_fail_dedup_window_secs {
+        policy.soft_fail_dedup_window_secs = win;
+    }
+    policy.duress_config.mode = req.duress_mode;
+    policy.duress_config.enabled = req.duress_mode != DuressMode::FailClosedOnly;
+    policy.duress_config.action = match req.duress_mode {
+        DuressMode::WipeAllSlots => DuressAction::WipeAllKeyslots,
+        DuressMode::FailClosedOnly | DuressMode::WipeAutounlockSlot => DuressAction::RevokeAutoSlot,
+    };
+    policy.duress_config.trigger_on_hostile_indicator = req.trigger_on_hostile_indicator;
+    policy.duress_config.trigger_on_admin_panic = req.trigger_on_admin_panic;
+    policy.duress_config.trigger_on_deadman_escalation = req.trigger_on_deadman_escalation;
+    policy.duress_config.post_duress_action = req.post_duress_action;
+    policy.duress_config.breakglass_confirmed = req.breakglass_confirmed;
+    policy.duress_config.double_confirmed_at_utc = if req.duress_mode != DuressMode::FailClosedOnly
+    {
+        Some(now.clone())
+    } else {
+        None
+    };
+
+    state
+        .store
+        .upsert_policy(policy)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    if client.status != ClientStatus::Revoked && client.status != ClientStatus::LockedOut {
+        client.status = if req.duress_mode != DuressMode::FailClosedOnly {
+            ClientStatus::DuressArmed
+        } else {
+            ClientStatus::Active
+        };
+    }
+    client.updated_at_utc = now;
+    state
+        .store
+        .upsert_client(client)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let mut ev = AuditEvent::new(
+        AuditComponent::LanLockServer,
+        Some(req.client_id),
+        AuditOutcome::DuressPolicyChanged,
+        ReasonCode::Ok.as_u16(),
+        state.monotonic_ms(),
+    );
+    ev.trigger_source = Some(format!("duress_mode:{:?}", req.duress_mode));
+    state.record_audit(ev);
+
+    Ok(Json(AdminAckResponse {
+        status: "policy_updated",
+        client_id: req.client_id,
+        share_epoch: None,
+    }))
+}
+
+async fn audit_export_handler(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+) -> Result<Json<AuditExportResponse>, StatusCode> {
+    let bearer = extract_bearer(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    if !state.token_store.consume(bearer, TokenScope::AuditRead) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let events = state
+        .store
+        .list_audits()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(AuditExportResponse {
+        node_ed25519_pk_hex: hex::encode(state.server_sk.verifying_key().to_bytes()),
+        event_count: events.len(),
+        events,
+    }))
+}
+
 pub fn build_admin_router(state: Arc<ServerRuntimeState>) -> Router {
     Router::new()
         .route("/v1/admin/enroll", post(enroll_handler))
         .route("/v1/admin/rotate", post(rotate_handler))
         .route("/v1/admin/revoke", post(revoke_handler))
+        .route("/v1/admin/panic/arm", post(panic_arm_handler))
+        .route("/v1/admin/panic/clear", post(panic_clear_handler))
+        .route("/v1/admin/clients/reauthorize", post(reauthorize_handler))
+        .route("/v1/admin/policy/duress", post(duress_policy_handler))
+        .route("/v1/admin/audit/export", get(audit_export_handler))
         .with_state(state)
 }
 

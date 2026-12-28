@@ -11,9 +11,9 @@ use axum::{
 };
 use lanlock_core::{
     audit::{AuditComponent, AuditEvent, AuditOutcome},
-    model::{BeaconClientStatus, DeadManState},
+    model::{BeaconClientStatus, DeadManState, PolicyVerdict},
     ratelimit::{apply_failure_strike, cooldown_elapsed, MonotonicRateLimiter},
-    store::decrypt_share_at_rest,
+    store::{active_panic_for_client, decrypt_share_at_rest},
 };
 use lanlock_proto::{
     crypto::{generate_nonce, verifying_key_from_bytes, x25519_generate},
@@ -383,74 +383,96 @@ fn handle_beacon_share_request(
         }
     }
 
-    // 3. Check DeadManState (armed_ok / lockdown / explicit admin panic_duress)
-    match record.deadman_state {
-        DeadManState::Lockdown => {
-            let ev = AuditEvent::new(
-                AuditComponent::OffsiteBeacon,
-                Some(client_uuid),
-                AuditOutcome::DenyDeadmanLockdown,
-                ReasonCode::DeadmanLockdown.as_u16(),
-                now_ms,
-            );
-            state.record_audit(ev);
-            return seal_beacon_response(
-                &mut pending.cipher,
-                deny_beacon(ReasonCode::DeadmanLockdown, None),
-            );
-        }
-        DeadManState::PanicDuress => {
-            if record.duress_opt_in {
-                record.token_epoch = record.token_epoch.saturating_add(1);
-                let token_epoch = record.token_epoch;
-                let action = record.duress_action;
-                let _ = state.store.upsert_client(record);
-
-                if let Ok(tok) = sign_duress_token(
-                    &state.beacon_sk,
-                    action.into(),
-                    pending.client_id,
-                    pending.client_nonce,
-                    beacon_nonce,
-                    token_epoch,
-                ) {
-                    let mut ev = AuditEvent::new(
-                        AuditComponent::OffsiteBeacon,
-                        Some(client_uuid),
-                        AuditOutcome::DuressIssued,
-                        ReasonCode::AdminPanicActive.as_u16(),
-                        now_ms,
-                    );
-                    ev.duress_action = Some(action);
-                    state.record_audit(ev);
-                    return seal_beacon_response(
-                        &mut pending.cipher,
-                        BeaconShareResponse {
-                            decision: DecisionKind::Duress,
-                            reason_code: ReasonCode::AdminPanicActive.as_u16(),
-                            share_index: None,
-                            remote_share: None,
-                            share_epoch: None,
-                            retry_after_secs: None,
-                            duress_token: Some(tok),
-                        },
-                    );
-                }
+    // 3. Check scoped PanicStateRecord (Global / Group / Client) AND DeadManState
+    let panic_states = state.store.list_panic_states().unwrap_or_default();
+    let active_panic =
+        active_panic_for_client(&panic_states, &client_uuid, record.client_group.as_deref());
+    let panic_trigger_source = active_panic
+        .as_ref()
+        .map(|p| format!("admin_panic:{}", p.scope_key))
+        .or_else(|| {
+            if record.deadman_state == DeadManState::PanicDuress {
+                Some(format!("beacon_panic:client:{client_uuid}"))
+            } else {
+                None
             }
-            let ev = AuditEvent::new(
-                AuditComponent::OffsiteBeacon,
-                Some(client_uuid),
-                AuditOutcome::DenyDeadmanLockdown,
-                ReasonCode::DeadmanLockdown.as_u16(),
-                now_ms,
-            );
-            state.record_audit(ev);
-            return seal_beacon_response(
-                &mut pending.cipher,
-                deny_beacon(ReasonCode::DeadmanLockdown, None),
-            );
+        });
+
+    if let Some(trigger_src) = panic_trigger_source {
+        if record.duress_opt_in {
+            record.token_epoch = record.token_epoch.saturating_add(1);
+            let token_epoch = record.token_epoch;
+            let action = record.duress_action;
+            // FR-022: Immediately revoke remote share & client status on DURESS
+            record.client_status = BeaconClientStatus::Revoked;
+            let _ = state.store.delete_remote_share(&client_uuid);
+            let _ = state.store.upsert_client(record);
+
+            if let Ok(tok) = sign_duress_token(
+                &state.beacon_sk,
+                action.into(),
+                pending.client_id,
+                pending.client_nonce,
+                beacon_nonce,
+                token_epoch,
+            ) {
+                let mut ev = AuditEvent::new(
+                    AuditComponent::OffsiteBeacon,
+                    Some(client_uuid),
+                    AuditOutcome::DuressIssued,
+                    ReasonCode::AdminPanicActive.as_u16(),
+                    now_ms,
+                );
+                ev.verdict = Some(PolicyVerdict::Duress);
+                ev.trigger_source = Some(trigger_src);
+                ev.duress_action = Some(action);
+                state.record_audit(ev);
+                return seal_beacon_response(
+                    &mut pending.cipher,
+                    BeaconShareResponse {
+                        decision: DecisionKind::Duress,
+                        reason_code: ReasonCode::AdminPanicActive.as_u16(),
+                        share_index: None,
+                        remote_share: None,
+                        share_epoch: None,
+                        retry_after_secs: None,
+                        duress_token: Some(tok),
+                    },
+                );
+            }
         }
-        DeadManState::ArmedOk => {}
+        // FailClosedOnly / !duress_opt_in under active panic -> non-destructive LOCKOUT
+        let mut ev = AuditEvent::new(
+            AuditComponent::OffsiteBeacon,
+            Some(client_uuid),
+            AuditOutcome::DenyLockedOut,
+            ReasonCode::AdminPanicActive.as_u16(),
+            now_ms,
+        );
+        ev.verdict = Some(PolicyVerdict::Lockout);
+        ev.trigger_source = Some(trigger_src);
+        state.record_audit(ev);
+        return seal_beacon_response(
+            &mut pending.cipher,
+            deny_beacon(ReasonCode::AdminPanicActive, None),
+        );
+    }
+
+    if record.deadman_state == DeadManState::Lockdown {
+        let mut ev = AuditEvent::new(
+            AuditComponent::OffsiteBeacon,
+            Some(client_uuid),
+            AuditOutcome::DenyDeadmanLockdown,
+            ReasonCode::DeadmanLockdown.as_u16(),
+            now_ms,
+        );
+        ev.verdict = Some(PolicyVerdict::Lockout);
+        ev.trigger_source = Some("deadman_lockdown".to_string());
+        state.record_audit(ev);
+        return seal_beacon_response(
+            &mut pending.cipher,
+            deny_beacon(ReasonCode::DeadmanLockdown, None),
+        );
     }
 
     // 4. Verify source ASN & IP/CIDR allowlists (joint-seizure defense, FR-006 + FR-013 strikes)

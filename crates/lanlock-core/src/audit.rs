@@ -6,10 +6,19 @@ use std::{
 };
 
 use chrono::Utc;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
 use uuid::Uuid;
 
-use crate::model::{DuressAction, SignalCategory, SignalKey};
+use crate::model::{DuressAction, PolicyVerdict, SignalCategory, SignalKey};
+
+const AUDIT_SIG_DOMAIN: &[u8] = b"lanlock-audit-v1";
+
+pub fn genesis_hash_hex() -> String {
+    "0".repeat(64)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +40,10 @@ pub enum AuditOutcome {
     DenyDeadmanLockdown,
     DenyVersionIncompatible,
     DuressIssued,
+    PanicArmed,
+    PanicCleared,
+    ClientReauthorized,
+    DuressPolicyChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,10 +71,20 @@ pub struct QuorumEvalSummary {
     pub passed: bool,
 }
 
-/// Structured, compile-time redacted audit event (FR-008, FR-010).
+/// Structured, compile-time redacted, tamper-evident audit event (`FR-008`, `FR-022`).
 /// Contains NO cryptographic shares, private keys, or reconstructed unlock secrets.
+/// When chained & signed via `ChainedAuditSigner`, each entry binds `seq`, `prev_hash_hex`,
+/// `entry_hash_hex`, and an Ed25519 `node_signature_hex` verifiable offline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEvent {
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default = "genesis_hash_hex")]
+    pub prev_hash_hex: String,
+    #[serde(default)]
+    pub entry_hash_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_signature_hex: Option<String>,
     pub event_id: Uuid,
     pub recorded_at_utc: String,
     pub clock_synced: bool,
@@ -70,11 +93,36 @@ pub struct AuditEvent {
     pub client_id: Option<Uuid>,
     pub protocol_version: String,
     pub outcome: AuditOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<PolicyVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_source: Option<String>,
     pub reason_code: u16,
     pub signal_results: Vec<SignalEvalSummary>,
     pub quorum_results: Vec<QuorumEvalSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duress_action: Option<DuressAction>,
+}
+
+/// Canonical payload hashed to produce `entry_hash_hex` (excludes `entry_hash_hex` and `node_signature_hex`).
+#[derive(Serialize)]
+struct CanonicalAuditBody<'a> {
+    seq: u64,
+    prev_hash_hex: &'a str,
+    event_id: &'a Uuid,
+    recorded_at_utc: &'a str,
+    clock_synced: bool,
+    monotonic_ms: u64,
+    component: AuditComponent,
+    client_id: Option<&'a Uuid>,
+    protocol_version: &'a str,
+    outcome: AuditOutcome,
+    verdict: Option<PolicyVerdict>,
+    trigger_source: Option<&'a str>,
+    reason_code: u16,
+    signal_results: &'a [SignalEvalSummary],
+    quorum_results: &'a [QuorumEvalSummary],
+    duress_action: Option<DuressAction>,
 }
 
 impl AuditEvent {
@@ -89,6 +137,10 @@ impl AuditEvent {
         // Treat wall-clock years < 2024 as unsynced RTC (e.g., cold-booted Pi Zero at 1970).
         let clock_synced = now.format("%Y").to_string().parse::<i32>().unwrap_or(1970) >= 2024;
         Self {
+            seq: 0,
+            prev_hash_hex: genesis_hash_hex(),
+            entry_hash_hex: String::new(),
+            node_signature_hex: None,
             event_id: Uuid::new_v4(),
             recorded_at_utc: now.to_rfc3339(),
             clock_synced,
@@ -97,12 +149,172 @@ impl AuditEvent {
             client_id,
             protocol_version: "1.0".to_string(),
             outcome,
+            verdict: None,
+            trigger_source: None,
             reason_code,
             signal_results: Vec::new(),
             quorum_results: Vec::new(),
             duress_action: None,
         }
     }
+
+    pub fn compute_entry_hash(&self) -> [u8; 32] {
+        let body = CanonicalAuditBody {
+            seq: self.seq,
+            prev_hash_hex: &self.prev_hash_hex,
+            event_id: &self.event_id,
+            recorded_at_utc: &self.recorded_at_utc,
+            clock_synced: self.clock_synced,
+            monotonic_ms: self.monotonic_ms,
+            component: self.component,
+            client_id: self.client_id.as_ref(),
+            protocol_version: &self.protocol_version,
+            outcome: self.outcome,
+            verdict: self.verdict,
+            trigger_source: self.trigger_source.as_deref(),
+            reason_code: self.reason_code,
+            signal_results: &self.signal_results,
+            quorum_results: &self.quorum_results,
+            duress_action: self.duress_action,
+        };
+        let bytes = serde_json::to_vec(&body).expect("canonical audit body serializes");
+        let mut hasher = Sha256::new();
+        hasher.update(b"lanlock-audit-entry-v1:");
+        hasher.update(&bytes);
+        let digest = hasher.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        out
+    }
+}
+
+/// Stateful per-node hash-chain + Ed25519 audit signer (`FR-022`, Clarifications Q5).
+pub struct ChainedAuditSigner {
+    signing_key: SigningKey,
+    state: Mutex<(u64, String)>,
+}
+
+impl ChainedAuditSigner {
+    pub fn new(signing_key: SigningKey) -> Self {
+        Self {
+            signing_key,
+            state: Mutex::new((0, genesis_hash_hex())),
+        }
+    }
+
+    pub fn from_existing(signing_key: SigningKey, existing: &[AuditEvent]) -> Self {
+        let (last_seq, last_hash) = existing
+            .last()
+            .filter(|e| e.seq > 0 && !e.entry_hash_hex.is_empty())
+            .map(|e| (e.seq, e.entry_hash_hex.clone()))
+            .unwrap_or_else(|| (0, genesis_hash_hex()));
+        Self {
+            signing_key,
+            state: Mutex::new((last_seq, last_hash)),
+        }
+    }
+
+    /// Assign next monotonic `seq`, bind `prev_hash_hex`, compute `entry_hash_hex`, and Ed25519-sign.
+    pub fn seal(&self, mut event: AuditEvent) -> AuditEvent {
+        let mut guard = self.state.lock().expect("audit signer mutex poisoned");
+        let next_seq = guard.0.saturating_add(1);
+        event.seq = next_seq;
+        event.prev_hash_hex = guard.1.clone();
+
+        let hash_bytes = event.compute_entry_hash();
+        let hash_hex = hex::encode(hash_bytes);
+
+        let mut msg = Vec::with_capacity(AUDIT_SIG_DOMAIN.len() + 32);
+        msg.extend_from_slice(AUDIT_SIG_DOMAIN);
+        msg.extend_from_slice(&hash_bytes);
+        let sig = self.signing_key.sign(&msg);
+
+        event.entry_hash_hex = hash_hex.clone();
+        event.node_signature_hex = Some(hex::encode(sig.to_bytes()));
+
+        *guard = (next_seq, hash_hex);
+        event
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum AuditChainError {
+    #[error("sequence gap or mismatch at index {index}: expected seq {expected}, found {found}")]
+    SequenceMismatch {
+        index: usize,
+        expected: u64,
+        found: u64,
+    },
+    #[error("prev_hash mismatch at seq {seq}: chain link broken")]
+    PrevHashMismatch { seq: u64 },
+    #[error("entry_hash mismatch at seq {seq}: entry payload tampered")]
+    EntryHashMismatch { seq: u64 },
+    #[error("missing node signature at seq {seq}")]
+    MissingSignature { seq: u64 },
+    #[error("invalid Ed25519 node signature at seq {seq}")]
+    InvalidSignature { seq: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditVerifyReport {
+    pub entries_verified: usize,
+    pub last_seq: u64,
+    pub head_hash_hex: String,
+}
+
+/// Pure offline verifier for hash-chained + Ed25519-signed node audit logs (`FR-022`).
+pub fn verify_audit_chain(
+    events: &[AuditEvent],
+    node_pk: &VerifyingKey,
+) -> Result<AuditVerifyReport, AuditChainError> {
+    let mut expected_seq = 1u64;
+    let mut expected_prev = genesis_hash_hex();
+
+    for (idx, ev) in events.iter().enumerate() {
+        if ev.seq != expected_seq {
+            return Err(AuditChainError::SequenceMismatch {
+                index: idx,
+                expected: expected_seq,
+                found: ev.seq,
+            });
+        }
+        if ev.prev_hash_hex != expected_prev {
+            return Err(AuditChainError::PrevHashMismatch { seq: ev.seq });
+        }
+
+        let recomputed = ev.compute_entry_hash();
+        let recomputed_hex = hex::encode(recomputed);
+        if ev.entry_hash_hex != recomputed_hex {
+            return Err(AuditChainError::EntryHashMismatch { seq: ev.seq });
+        }
+
+        let sig_hex = ev
+            .node_signature_hex
+            .as_deref()
+            .ok_or(AuditChainError::MissingSignature { seq: ev.seq })?;
+        let sig_bytes =
+            hex::decode(sig_hex).map_err(|_| AuditChainError::InvalidSignature { seq: ev.seq })?;
+        let sig_arr: [u8; 64] = sig_bytes
+            .try_into()
+            .map_err(|_| AuditChainError::InvalidSignature { seq: ev.seq })?;
+        let sig = Signature::from_bytes(&sig_arr);
+
+        let mut msg = Vec::with_capacity(AUDIT_SIG_DOMAIN.len() + 32);
+        msg.extend_from_slice(AUDIT_SIG_DOMAIN);
+        msg.extend_from_slice(&recomputed);
+        node_pk
+            .verify(&msg, &sig)
+            .map_err(|_| AuditChainError::InvalidSignature { seq: ev.seq })?;
+
+        expected_prev = recomputed_hex;
+        expected_seq = expected_seq.saturating_add(1);
+    }
+
+    Ok(AuditVerifyReport {
+        entries_verified: events.len(),
+        last_seq: expected_seq.saturating_sub(1),
+        head_hash_hex: expected_prev,
+    })
 }
 
 pub trait AuditSink: Send + Sync {
@@ -168,5 +380,85 @@ impl AuditSink for JsonlFileAuditSink {
                 let _ = writeln!(f, "{line}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lanlock_proto::crypto::generate_ed25519_keypair;
+
+    #[test]
+    fn audit_chain_verifies_and_detects_tamper_deletion_reorder_and_wrong_key() {
+        let sk = generate_ed25519_keypair();
+        let pk = sk.verifying_key();
+        let wrong_pk = generate_ed25519_keypair().verifying_key();
+
+        let signer = ChainedAuditSigner::new(sk);
+        let e1 = signer.seal(AuditEvent::new(
+            AuditComponent::LanLockServer,
+            Some(Uuid::new_v4()),
+            AuditOutcome::Allow,
+            0,
+            100,
+        ));
+        let mut e2 = AuditEvent::new(
+            AuditComponent::LanLockServer,
+            Some(Uuid::new_v4()),
+            AuditOutcome::PanicArmed,
+            0x2002,
+            200,
+        );
+        e2.verdict = Some(PolicyVerdict::Duress);
+        e2.trigger_source = Some("admin_panic:global".to_string());
+        let e2 = signer.seal(e2);
+        let e3 = signer.seal(AuditEvent::new(
+            AuditComponent::LanLockServer,
+            None,
+            AuditOutcome::PanicCleared,
+            0,
+            300,
+        ));
+
+        let chain = vec![e1.clone(), e2.clone(), e3.clone()];
+        let report = verify_audit_chain(&chain, &pk).expect("valid chain verifies");
+        assert_eq!(report.entries_verified, 3);
+        assert_eq!(report.last_seq, 3);
+
+        // Wrong signing key rejected
+        assert_eq!(
+            verify_audit_chain(&chain, &wrong_pk),
+            Err(AuditChainError::InvalidSignature { seq: 1 })
+        );
+
+        // Payload modification rejected
+        let mut tampered = chain.clone();
+        tampered[1].reason_code = 0;
+        assert_eq!(
+            verify_audit_chain(&tampered, &pk),
+            Err(AuditChainError::EntryHashMismatch { seq: 2 })
+        );
+
+        // Deletion / sequence gap rejected
+        let deleted = vec![e1.clone(), e3.clone()];
+        assert_eq!(
+            verify_audit_chain(&deleted, &pk),
+            Err(AuditChainError::SequenceMismatch {
+                index: 1,
+                expected: 2,
+                found: 3
+            })
+        );
+
+        // Reordering rejected
+        let reordered = vec![e2, e1, e3];
+        assert_eq!(
+            verify_audit_chain(&reordered, &pk),
+            Err(AuditChainError::SequenceMismatch {
+                index: 0,
+                expected: 1,
+                found: 2
+            })
+        );
     }
 }

@@ -11,7 +11,7 @@ use std::{
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use lanlock_core::{
-    audit::{AuditEvent, AuditSink},
+    audit::{AuditEvent, AuditSink, ChainedAuditSigner},
     ratelimit::MonotonicRateLimiter,
     store::ServerStore,
     tokens::EnrollmentTokenStore,
@@ -36,6 +36,7 @@ pub struct ServerRuntimeState {
     pub capabilities: u32,
     pub store: Arc<dyn ServerStore>,
     pub audit: Arc<dyn AuditSink>,
+    pub audit_signer: Arc<ChainedAuditSigner>,
     pub rate_limiter: Arc<MonotonicRateLimiter>,
     pub challenges: Arc<Mutex<ChallengeCache<PendingServerChallenge>>>,
     pub extra_beacon_pks: HashMap<String, VerifyingKey>,
@@ -55,6 +56,11 @@ impl ServerRuntimeState {
         audit: Arc<dyn AuditSink>,
     ) -> Self {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let existing_audits = store.list_audits().unwrap_or_default();
+        let audit_signer = Arc::new(ChainedAuditSigner::from_existing(
+            server_sk.clone(),
+            &existing_audits,
+        ));
         Self {
             server_id,
             server_sk,
@@ -62,6 +68,7 @@ impl ServerRuntimeState {
             capabilities: CAP_CORE_UNLOCK_V1 | CAP_BEACON_RELAY | CAP_DURESS_TOKENS,
             store,
             audit,
+            audit_signer,
             rate_limiter: Arc::new(MonotonicRateLimiter::new(Duration::from_secs(60), 120)),
             challenges: Arc::new(Mutex::new(ChallengeCache::new(DEFAULT_CHALLENGE_TTL))),
             extra_beacon_pks: HashMap::new(),
@@ -81,8 +88,9 @@ impl ServerRuntimeState {
     }
 
     pub fn record_audit(&self, event: AuditEvent) {
-        let _ = self.store.append_audit(&event);
-        self.audit.record(event);
+        let sealed = self.audit_signer.seal(event);
+        let _ = self.store.append_audit(&sealed);
+        self.audit.record(sealed);
     }
 }
 

@@ -10,14 +10,17 @@ use lanlock_core::{
     config::ClientConfigBundle,
     keyprotect::KeyProtectionProvider,
     luks::LuksBackend,
-    model::DuressAction,
+    model::{DuressAction, PostDuressAction},
 };
 use lanlock_proto::crypto::{verifying_key_from_bytes, Secret32};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::{
-    duress::execute_verified_duress,
+    duress::{
+        execute_verified_duress_with_power, HostPowerController, LinuxPowerController,
+        MockPowerController,
+    },
     orchestrator::{run_unlock_orchestrator, BeaconEndpointConfig, ClientConfig, UnlockOutcome},
 };
 
@@ -43,6 +46,7 @@ pub enum AskpassOutcome {
     DuressExecuted {
         action: DuressAction,
         volumes: Vec<String>,
+        post_action: PostDuressAction,
     },
 }
 
@@ -179,13 +183,9 @@ pub fn build_runtime_config(
     })
 }
 
-/// Run the early-boot `systemd-ask-password` agent (`FR-009`, `FR-010`, `FR-016`, `FR-021`):
-/// - Matches active `ask.*` prompts against enrolled LUKS volume UUIDs.
-/// - Watches for `ask.*` file disappearance (operator entered passphrase manually at console/IPMI)
-///   and immediately cancels retries when manual override occurs.
-/// - Answers all enrolled volumes (root + secondary) over their UNIX `SOCK_DGRAM` sockets.
-/// - Executes verified opt-in LUKS duress ONLY when `allow_duress_execution == true`.
-/// - Zeroizes all secret material on return.
+/// Run the early-boot `systemd-ask-password` agent (`FR-009`, `FR-010`, `FR-016`, `FR-021`, `FR-024`)
+/// using a safe `MockPowerController` (for tests and non-poweroff callers). Production `askpass`
+/// CLI invocations use `run_askpass_agent_live` with `LinuxPowerController`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_askpass_agent(
     bundle: &ClientConfigBundle,
@@ -193,6 +193,69 @@ pub async fn run_askpass_agent(
     http: &reqwest::Client,
     key_provider: &dyn KeyProtectionProvider,
     luks: &dyn LuksBackend,
+    hw: &dyn HardwareCollector,
+    lan: &dyn LanCollector,
+    canary: &dyn CanaryCollector,
+    external_cancel: CancellationToken,
+    secondary_wait: Duration,
+) -> AskpassOutcome {
+    let power = MockPowerController::default();
+    run_askpass_agent_with_power(
+        bundle,
+        ask_dir,
+        http,
+        key_provider,
+        luks,
+        &power,
+        hw,
+        lan,
+        canary,
+        external_cancel,
+        secondary_wait,
+    )
+    .await
+}
+
+/// Production entrypoint using `LinuxPowerController` for real early-boot hosts (`FR-024`).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_askpass_agent_live(
+    bundle: &ClientConfigBundle,
+    ask_dir: &Path,
+    http: &reqwest::Client,
+    key_provider: &dyn KeyProtectionProvider,
+    luks: &dyn LuksBackend,
+    hw: &dyn HardwareCollector,
+    lan: &dyn LanCollector,
+    canary: &dyn CanaryCollector,
+    external_cancel: CancellationToken,
+    secondary_wait: Duration,
+) -> AskpassOutcome {
+    let power = LinuxPowerController;
+    run_askpass_agent_with_power(
+        bundle,
+        ask_dir,
+        http,
+        key_provider,
+        luks,
+        &power,
+        hw,
+        lan,
+        canary,
+        external_cancel,
+        secondary_wait,
+    )
+    .await
+}
+
+/// Full early-boot `systemd-ask-password` agent with injectable `HostPowerController` (`FR-024`).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_askpass_agent_with_power(
+    bundle: &ClientConfigBundle,
+    ask_dir: &Path,
+    http: &reqwest::Client,
+    key_provider: &dyn KeyProtectionProvider,
+    luks: &dyn LuksBackend,
+    power: &dyn HostPowerController,
     hw: &dyn HardwareCollector,
     lan: &dyn LanCollector,
     canary: &dyn CanaryCollector,
@@ -286,15 +349,19 @@ pub async fn run_askpass_agent(
         }
         UnlockOutcome::FallbackConsole { reason, .. } => AskpassOutcome::FallbackConsole { reason },
         UnlockOutcome::DuressVerified { action, .. } => {
-            match execute_verified_duress(
+            match execute_verified_duress_with_power(
                 bundle.allow_duress_execution,
+                bundle.duress_mode,
+                bundle.post_duress_action,
                 action,
                 &bundle.volumes,
                 luks,
+                power,
             ) {
                 Ok(report) => AskpassOutcome::DuressExecuted {
                     action: report.action,
                     volumes: report.volumes_affected,
+                    post_action: report.post_action_executed,
                 },
                 Err(e) => AskpassOutcome::FallbackConsole {
                     reason: format!("duress refused/failed safely: {e}"),

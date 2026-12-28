@@ -15,8 +15,13 @@ use lanlock_core::{
     config::{ClientConfigBundle, NetMode, NetworkBootConfig},
     keyprotect::AutoKeyProtectionProvider,
     luks::CryptsetupLuksBackend,
+    model::{DuressMode, PostDuressAction},
 };
 use lanlock_enroll::{
+    admin_ops::{
+        panic_arm, panic_clear, parse_panic_scope, reauthorize_client, update_duress_policy,
+        verify_audit_export_file, DuressPolicyUpdateParams,
+    },
     breakglass::decrypt_envelope,
     initramfs::DracutAdapter,
     registration::{
@@ -45,6 +50,72 @@ struct Cli {
 enum CliNetMode {
     Dhcp,
     Static,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliDuressMode {
+    FailClosedOnly,
+    WipeAutounlockSlot,
+    WipeAllSlots,
+}
+
+impl From<CliDuressMode> for DuressMode {
+    fn from(m: CliDuressMode) -> Self {
+        match m {
+            CliDuressMode::FailClosedOnly => DuressMode::FailClosedOnly,
+            CliDuressMode::WipeAutounlockSlot => DuressMode::WipeAutounlockSlot,
+            CliDuressMode::WipeAllSlots => DuressMode::WipeAllSlots,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliPostDuressAction {
+    ConsoleFallback,
+    Halt,
+    Poweroff,
+}
+
+impl From<CliPostDuressAction> for PostDuressAction {
+    fn from(a: CliPostDuressAction) -> Self {
+        match a {
+            CliPostDuressAction::ConsoleFallback => PostDuressAction::ConsoleFallback,
+            CliPostDuressAction::Halt => PostDuressAction::Halt,
+            CliPostDuressAction::Poweroff => PostDuressAction::Poweroff,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum PanicAction {
+    /// Immediately arm panic mode (blocks share release & arms opted-in duress directives).
+    Arm {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        token: String,
+        /// Target scope: `global`, `group:<name>`, or `client:<uuid>`
+        #[arg(long)]
+        scope: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long, default_value = "admin-cli")]
+        triggered_by: String,
+    },
+    /// Clear panic mode (targeted non-revoked clients remain suspended until explicitly re-authorized).
+    Clear {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        token: String,
+        /// Target scope: `global`, `group:<name>`, or `client:<uuid>`
+        #[arg(long)]
+        scope: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long, default_value = "admin-cli")]
+        triggered_by: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -160,6 +231,63 @@ enum Commands {
         offline_bundle: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         skip_initramfs: bool,
+    },
+    /// Arm or clear authenticated panic mode on a LAN Lock server or off-site beacon.
+    Panic {
+        #[command(subcommand)]
+        action: PanicAction,
+    },
+    /// Explicitly re-authorize a suspended client after panic clear or soft-fail lockout.
+    Reauthorize {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        client_id: Uuid,
+        #[arg(long, default_value = "admin-cli")]
+        triggered_by: String,
+    },
+    /// Configure per-client tiered duress mode, post-duress host action, and soft-fail lockout.
+    DuressPolicy {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        client_id: Uuid,
+        #[arg(long)]
+        client_group: Option<String>,
+        #[arg(long, value_enum)]
+        mode: CliDuressMode,
+        #[arg(long, default_value_t = false)]
+        trigger_on_hostile_indicator: bool,
+        #[arg(long, default_value_t = true)]
+        trigger_on_admin_panic: bool,
+        #[arg(long, default_value_t = false)]
+        trigger_on_deadman_escalation: bool,
+        #[arg(long, value_enum)]
+        post_action: Option<CliPostDuressAction>,
+        #[arg(long)]
+        soft_fail_lockout_threshold: Option<u32>,
+        #[arg(long)]
+        soft_fail_dedup_window_secs: Option<u32>,
+        /// Confirm verified offline Break-Glass Recovery Package exists (`FR-018`).
+        #[arg(long, default_value_t = false)]
+        breakglass_confirmed: bool,
+        /// Non-interactive double-confirmation phrase (`CONFIRM-WIPE-AUTOUNLOCK-SLOT` or `CONFIRM-WIPE-ALL-SLOTS`).
+        #[arg(long)]
+        confirm_phrase: Option<String>,
+        /// Optional local `/etc/lanlock/client.json` to synchronize local duress ceiling.
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Verify hash-chain continuity and Ed25519 signatures of an exported node audit log offline.
+    AuditVerify {
+        #[arg(long = "input")]
+        input: PathBuf,
+        #[arg(long)]
+        node_pk_hex: Option<String>,
     },
 }
 
@@ -623,6 +751,161 @@ async fn main() -> ExitCode {
                 Err(e) => {
                     eprintln!("lanlock unenroll failed: {e}");
                     workflow_exit_code(&e)
+                }
+            }
+        }
+        Commands::Panic { action } => match action {
+            PanicAction::Arm {
+                target,
+                token,
+                scope,
+                reason,
+                triggered_by,
+            } => {
+                let parsed_scope = match parse_panic_scope(&scope) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("lanlock panic arm: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                match panic_arm(&http, &target, &token, parsed_scope, &reason, &triggered_by).await
+                {
+                    Ok(resp) => {
+                        println!(
+                            "Panic ARMED on {} (scope={}, affected_clients={})",
+                            target, resp.scope_key, resp.affected_clients
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("lanlock panic arm failed: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            PanicAction::Clear {
+                target,
+                token,
+                scope,
+                reason,
+                triggered_by,
+            } => {
+                let parsed_scope = match parse_panic_scope(&scope) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("lanlock panic clear: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                match panic_clear(&http, &target, &token, parsed_scope, &reason, &triggered_by)
+                    .await
+                {
+                    Ok(resp) => {
+                        println!(
+                            "Panic CLEARED on {} (scope={}, suspended_clients={}). Run `lanlock reauthorize` for each client to resume unattended unlock.",
+                            target, resp.scope_key, resp.affected_clients
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("lanlock panic clear failed: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+        },
+        Commands::Reauthorize {
+            target,
+            token,
+            client_id,
+            triggered_by,
+        } => match reauthorize_client(&http, &target, &token, client_id, &triggered_by).await {
+            Ok(resp) => {
+                println!(
+                    "Re-authorized client {} on {} (status={})",
+                    resp.client_id, target, resp.client_status
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("lanlock reauthorize failed: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Commands::DuressPolicy {
+            target,
+            token,
+            client_id,
+            client_group,
+            mode,
+            trigger_on_hostile_indicator,
+            trigger_on_admin_panic,
+            trigger_on_deadman_escalation,
+            post_action,
+            soft_fail_lockout_threshold,
+            soft_fail_dedup_window_secs,
+            breakglass_confirmed,
+            confirm_phrase,
+            config,
+        } => {
+            let duress_mode: DuressMode = mode.into();
+            let final_phrase = if let Some(expected) = duress_mode.confirmation_phrase() {
+                if let Some(p) = confirm_phrase {
+                    Some(p)
+                } else {
+                    eprintln!(
+                        "WARNING: Enabling destructive duress mode `{duress_mode:?}` can permanently erase LUKS keyslots/data!"
+                    );
+                    eprint!("Type exact confirmation phrase [{expected}]: ");
+                    let _ = io::stderr().flush();
+                    let mut line = String::new();
+                    let _ = io::stdin().lock().read_line(&mut line);
+                    Some(line.trim().to_string())
+                }
+            } else {
+                None
+            };
+
+            let params = DuressPolicyUpdateParams {
+                client_id,
+                client_group,
+                duress_mode,
+                trigger_on_hostile_indicator,
+                trigger_on_admin_panic,
+                trigger_on_deadman_escalation,
+                post_duress_action: post_action.map(Into::into),
+                soft_fail_lockout_threshold,
+                soft_fail_dedup_window_secs,
+                breakglass_confirmed,
+                confirmation_phrase: final_phrase,
+            };
+            match update_duress_policy(&http, &target, &token, &params, config.as_deref()).await {
+                Ok(()) => {
+                    println!(
+                        "Updated duress policy for client {} on {} (mode={:?})",
+                        client_id, target, duress_mode
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("lanlock duress-policy failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::AuditVerify { input, node_pk_hex } => {
+            match verify_audit_export_file(&input, node_pk_hex.as_deref()) {
+                Ok(report) => {
+                    println!(
+                        "Audit chain VERIFIED: {} entries (last_seq={}, head_hash={})",
+                        report.entries_verified, report.last_seq, report.head_hash_hex
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Audit chain verification FAILED: {e}");
+                    ExitCode::FAILURE
                 }
             }
         }

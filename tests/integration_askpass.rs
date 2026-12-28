@@ -106,6 +106,8 @@ fn build_bundle_for_rig(
         volumes,
         use_beacon_relay: false,
         allow_duress_execution: false,
+        duress_mode: lanlock_core::model::DuressMode::FailClosedOnly,
+        post_duress_action: None,
         retry_budget_secs,
         backoff_initial_ms: 50,
         backoff_max_ms: 150,

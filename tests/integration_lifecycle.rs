@@ -297,6 +297,7 @@ async fn test_early_boot_opt_in_duress_safety_and_execution() {
         trigger_on_hostile_indicator: true,
         trigger_on_admin_panic: true,
         trigger_on_deadman_escalation: false,
+        ..DuressPolicyConfig::default()
     };
     rig.server_store.upsert_policy(policy.clone()).unwrap();
 
@@ -387,6 +388,8 @@ async fn test_early_boot_opt_in_duress_safety_and_execution() {
         }],
         use_beacon_relay: false,
         allow_duress_execution: false, // DEFAULT OFF
+        duress_mode: lanlock_core::model::DuressMode::FailClosedOnly,
+        post_duress_action: None,
         retry_budget_secs: 10,
         backoff_initial_ms: 50,
         backoff_max_ms: 100,
@@ -441,6 +444,14 @@ async fn test_early_boot_opt_in_duress_safety_and_execution() {
     assert_eq!(luks.active_slots("/dev/mock0"), vec![0, auto_slot, bg_slot]);
 
     // 3. Opt-in RevokeAutoSlot -> kills ONLY auto_unlock_keyslot, preserving slot 0 and bg_slot!
+    // (Re-arm client on server since Step 1's hostile-indicator DURESS revoked server status per FR-022)
+    let mut c_step3 = rig
+        .server_store
+        .get_client(&rig.client_id)
+        .unwrap()
+        .unwrap();
+    c_step3.status = ClientStatus::DuressArmed;
+    rig.server_store.upsert_client(c_step3).unwrap();
     rig.lan.signals.gateway_mac = Some("66:66:66:66:66:66".to_string());
     let out_revoke = run_askpass_agent(
         &bundle,
@@ -464,9 +475,19 @@ async fn test_early_boot_opt_in_duress_safety_and_execution() {
     ));
     assert_eq!(luks.active_slots("/dev/mock0"), vec![0, bg_slot]);
 
-    // 4. Opt-in WipeAllKeyslots -> erases all LUKS keyslots on verified active-nonce token!
+    // 4. Opt-in WipeAllKeyslots -> erases all LUKS keyslots on verified active-nonce panic token!
+    policy.duress_config.mode = lanlock_core::model::DuressMode::WipeAllSlots;
     policy.duress_config.action = DuressAction::WipeAllKeyslots;
     rig.server_store.upsert_policy(policy).unwrap();
+    let mut c_rearm = rig
+        .server_store
+        .get_client(&rig.client_id)
+        .unwrap()
+        .unwrap();
+    c_rearm.status = ClientStatus::DuressArmed;
+    c_rearm.duress_panic_armed = true;
+    rig.server_store.upsert_client(c_rearm).unwrap();
+    bundle.duress_mode = lanlock_core::model::DuressMode::WipeAllSlots;
     let out_wipe = run_askpass_agent(
         &bundle,
         &ask_dir,

@@ -400,6 +400,8 @@ where
         volumes: bindings,
         use_beacon_relay: req.use_beacon_relay,
         allow_duress_execution: req.allow_duress_execution,
+        duress_mode: lanlock_core::model::DuressMode::FailClosedOnly,
+        post_duress_action: None,
         retry_budget_secs: req.retry_budget_secs,
         backoff_initial_ms: 1000,
         backoff_max_ms: 10_000,

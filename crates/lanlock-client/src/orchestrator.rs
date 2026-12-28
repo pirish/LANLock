@@ -391,17 +391,19 @@ async fn execute_single_attempt(
         }
     };
 
-    // 4. Retrieve remote beacon shares BEFORE sealing & sending ATTESTATION_SUBMIT so
-    //    `server_cipher` tx sequence counters remain strictly sequential during BEACON_RELAY.
+    // 4. Request shares/verdicts from ALL prepared off-site beacons BEFORE sealing & sending
+    //    ATTESTATION_SUBMIT so `server_cipher` tx sequence counters remain strictly sequential
+    //    during BEACON_RELAY, any panicked/locked-out beacon overrides a seized server's ALLOW
+    //    (`FR-023`, `FR-024`), and M-of-N WipeAllKeyslots quorum collects distinct verified issuers.
     let mut beacon_shares: Vec<(u8, Secret32)> = Vec::new();
     let mut seen_indices: HashSet<u8> = HashSet::new();
     let mut permanent_beacon_denials = 0usize;
     let mut last_beacon_code: Option<ReasonCode> = None;
+    let mut beacon_lockout_seen = false;
+    let mut verified_duress: Vec<(String, DuressSource, DuressAction, DuressToken)> = Vec::new();
+    let mut seen_duress_issuers: HashSet<String> = HashSet::new();
 
     for b_sess in &mut prepared_beacons {
-        if beacon_shares.len() >= config.beacon_threshold_m as usize {
-            break;
-        }
         match request_beacon_share(config, http, &mut conn, &mut server_cipher, b_sess).await {
             BeaconShareResult::Share {
                 index,
@@ -413,28 +415,49 @@ async fn execute_single_attempt(
                 }
             }
             BeaconShareResult::Duress(tok) => {
-                if config.allow_duress_execution
-                    && verify_duress_token(
-                        &b_sess.beacon_pk,
-                        &client_id_bytes,
-                        &b_sess.client_nonce,
-                        &b_sess.beacon_nonce,
-                        &tok,
-                    )
-                    .is_ok()
+                if verify_duress_token(
+                    &b_sess.beacon_pk,
+                    &client_id_bytes,
+                    &b_sess.client_nonce,
+                    &b_sess.beacon_nonce,
+                    &tok,
+                )
+                .is_ok()
                 {
-                    return AttemptResult::Done(UnlockOutcome::DuressVerified {
-                        source: DuressSource::OffsiteBeacon,
-                        action: tok.duress_action.into(),
-                        token: tok,
-                    });
+                    // Any cryptographically verified beacon duress ALWAYS blocks unlock (`FR-023`)
+                    beacon_lockout_seen = true;
+                    permanent_beacon_denials += 1;
+                    last_beacon_code = Some(ReasonCode::AdminPanicActive);
+                    if config.allow_duress_execution {
+                        let issuer_id = format!("beacon:{}", b_sess.beacon_id);
+                        if seen_duress_issuers.insert(issuer_id.clone()) {
+                            verified_duress.push((
+                                issuer_id,
+                                DuressSource::OffsiteBeacon,
+                                tok.duress_action.into(),
+                                tok,
+                            ));
+                        }
+                    }
+                } else {
+                    // Forged / mis-signed / replayed duress token -> unconditionally ignore (`SC-009`)
+                    permanent_beacon_denials += 1;
+                    last_beacon_code = Some(ReasonCode::AuthFailed);
                 }
-                // Forged or unopted duress token -> ignore/fail closed safely
-                permanent_beacon_denials += 1;
-                last_beacon_code = Some(ReasonCode::AuthFailed);
             }
             BeaconShareResult::Denied { code, transient } => {
                 last_beacon_code = code;
+                if matches!(
+                    code,
+                    Some(
+                        ReasonCode::AdminPanicActive
+                            | ReasonCode::DeadmanLockdown
+                            | ReasonCode::ClientLockedOut
+                            | ReasonCode::ClientRevoked
+                    )
+                ) {
+                    beacon_lockout_seen = true;
+                }
                 if !transient {
                     permanent_beacon_denials += 1;
                 }
@@ -446,13 +469,19 @@ async fn execute_single_attempt(
     let enc_submit = match server_cipher.seal_frame(MsgType::AttestationSubmit, &submit_cbor) {
         Ok(e) => e,
         Err(e) => {
+            if let Some(duress_out) = resolve_verified_duress_quorum(config, &verified_duress) {
+                return AttemptResult::Done(duress_out);
+            }
             return AttemptResult::Done(UnlockOutcome::FallbackConsole {
                 reason: format!("encrypting ATTESTATION_SUBMIT failed: {e}"),
                 last_reason_code: None,
-            })
+            });
         }
     };
     if let Err(e) = conn.send_raw(&enc_submit).await {
+        if let Some(duress_out) = resolve_verified_duress_quorum(config, &verified_duress) {
+            return AttemptResult::Done(duress_out);
+        }
         return AttemptResult::Retry {
             reason: e,
             code: None,
@@ -463,15 +492,21 @@ async fn execute_single_attempt(
     let (dec_frame, _) = match conn.recv_frame().await {
         Ok(f) => f,
         Err(e) => {
+            if let Some(duress_out) = resolve_verified_duress_quorum(config, &verified_duress) {
+                return AttemptResult::Done(duress_out);
+            }
             return AttemptResult::Retry {
                 reason: format!("failed reading UNLOCK_DECISION: {e}"),
                 code: None,
                 retry_after: None,
-            }
+            };
         }
     };
 
     if dec_frame.header.msg_type != MsgType::UnlockDecision {
+        if let Some(duress_out) = resolve_verified_duress_quorum(config, &verified_duress) {
+            return AttemptResult::Done(duress_out);
+        }
         return AttemptResult::Done(UnlockOutcome::FallbackConsole {
             reason: "unexpected response instead of UNLOCK_DECISION".to_string(),
             last_reason_code: Some(ReasonCode::MalformedFrame),
@@ -481,22 +516,68 @@ async fn execute_single_attempt(
     let dec_pt = match server_cipher.open_frame(&dec_frame) {
         Ok(pt) => pt,
         Err(_) => {
+            if let Some(duress_out) = resolve_verified_duress_quorum(config, &verified_duress) {
+                return AttemptResult::Done(duress_out);
+            }
             return AttemptResult::Done(UnlockOutcome::FallbackConsole {
                 reason: "UNLOCK_DECISION AEAD authentication failed".to_string(),
                 last_reason_code: Some(ReasonCode::AuthFailed),
-            })
+            });
         }
     };
 
     let decision = match UnlockDecision::decode(&dec_pt) {
         Ok(d) => d,
         Err(e) => {
+            if let Some(duress_out) = resolve_verified_duress_quorum(config, &verified_duress) {
+                return AttemptResult::Done(duress_out);
+            }
             return AttemptResult::Done(UnlockOutcome::FallbackConsole {
                 reason: format!("malformed UNLOCK_DECISION: {e}"),
                 last_reason_code: Some(ReasonCode::MalformedFrame),
-            })
+            });
         }
     };
+
+    // Collect verified server duress token (if any) before applying strict verdict precedence
+    // (`DURESS > LOCKOUT > SOFT_FAIL > ALLOW`) and M-of-N issuer quorum (`FR-023`, `FR-024`).
+    if decision.decision == DecisionKind::Duress {
+        if let Some(tok) = decision.duress_token.clone() {
+            if config.allow_duress_execution
+                && verify_duress_token(
+                    &config.server_pk,
+                    &client_id_bytes,
+                    &client_nonce,
+                    &server_chal.server_nonce,
+                    &tok,
+                )
+                .is_ok()
+                && seen_duress_issuers.insert("server".to_string())
+            {
+                verified_duress.push((
+                    "server".to_string(),
+                    DuressSource::LanLockServer,
+                    tok.duress_action.into(),
+                    tok,
+                ));
+            }
+        }
+    }
+
+    // Precedence Step 1: Verified DURESS directives (with M-of-N quorum for WipeAllKeyslots)
+    if let Some(duress_out) = resolve_verified_duress_quorum(config, &verified_duress) {
+        return AttemptResult::Done(duress_out);
+    }
+
+    // Precedence Step 2: Any verified beacon panic/lockout ALWAYS overrides a seized server's ALLOW
+    // (local_share and beacon_shares drop & zeroize immediately).
+    if beacon_lockout_seen {
+        return AttemptResult::Done(UnlockOutcome::FallbackConsole {
+            reason: "off-site beacon panic/lockout overrode unlock (non-destructive fail-closed)"
+                .to_string(),
+            last_reason_code: last_beacon_code.or(Some(ReasonCode::AdminPanicActive)),
+        });
+    }
 
     let local_share = match decision.decision {
         DecisionKind::Allow => {
@@ -515,26 +596,9 @@ async fn execute_single_attempt(
             Secret32::new(raw_share)
         }
         DecisionKind::Duress => {
-            if let Some(tok) = decision.duress_token.clone() {
-                if config.allow_duress_execution
-                    && verify_duress_token(
-                        &config.server_pk,
-                        &client_id_bytes,
-                        &client_nonce,
-                        &server_chal.server_nonce,
-                        &tok,
-                    )
-                    .is_ok()
-                {
-                    return AttemptResult::Done(UnlockOutcome::DuressVerified {
-                        source: DuressSource::LanLockServer,
-                        action: tok.duress_action.into(),
-                        token: tok,
-                    });
-                }
-            }
             return AttemptResult::Done(UnlockOutcome::FallbackConsole {
-                reason: "rejected invalid or unopted server duress token".to_string(),
+                reason: "rejected invalid, unopted, or below-quorum server duress token"
+                    .to_string(),
                 last_reason_code: Some(ReasonCode::AuthFailed),
             });
         }
@@ -615,6 +679,52 @@ async fn execute_single_attempt(
 
     // `local_share`, `beacon_shares`, and `remote_secret` drop and zeroize here.
     AttemptResult::Done(UnlockOutcome::Unlocked { volume_keys })
+}
+
+fn resolve_verified_duress_quorum(
+    config: &ClientConfig,
+    verified: &[(String, DuressSource, DuressAction, DuressToken)],
+) -> Option<UnlockOutcome> {
+    if !config.allow_duress_execution || verified.is_empty() {
+        return None;
+    }
+    let required_quorum = config.beacon_threshold_m.max(1) as usize;
+    let wipe_all_entries: Vec<_> = verified
+        .iter()
+        .filter(|(_, _, a, _)| *a == DuressAction::WipeAllKeyslots)
+        .collect();
+    if wipe_all_entries.len() >= required_quorum {
+        let (_, source, _, tok) = wipe_all_entries
+            .iter()
+            .find(|(_, src, _, _)| *src == DuressSource::OffsiteBeacon)
+            .copied()
+            .unwrap_or(wipe_all_entries[0]);
+        return Some(UnlockOutcome::DuressVerified {
+            source: *source,
+            action: DuressAction::WipeAllKeyslots,
+            token: tok.clone(),
+        });
+    }
+    if let Some((_, source, _, tok)) = verified
+        .iter()
+        .find(|(_, _, a, _)| *a == DuressAction::RevokeAutoSlot)
+    {
+        return Some(UnlockOutcome::DuressVerified {
+            source: *source,
+            action: DuressAction::RevokeAutoSlot,
+            token: tok.clone(),
+        });
+    }
+    // Below-quorum WipeAllKeyslots (1..M issuers): strictly refuse unlock (`LOCKOUT` / console
+    // fallback) without mutating any LUKS keyslot (`FR-023`).
+    Some(UnlockOutcome::FallbackConsole {
+        reason: format!(
+            "wipe_all_slots below M-of-N issuer quorum ({} of {} verified issuers); refused unlock non-destructively",
+            wipe_all_entries.len(),
+            required_quorum
+        ),
+        last_reason_code: Some(ReasonCode::AdminPanicActive),
+    })
 }
 
 async fn prepare_beacon_session(

@@ -9,11 +9,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::{routing::post, Router};
+use axum::{
+    routing::{get, post},
+    Router,
+};
 use ed25519_dalek::SigningKey;
 use ipnet::IpNet;
 use lanlock_core::{
-    audit::{AuditEvent, AuditSink},
+    audit::{AuditEvent, AuditSink, ChainedAuditSigner},
     ratelimit::MonotonicRateLimiter,
     store::BeaconStore,
     tokens::EnrollmentTokenStore,
@@ -103,6 +106,7 @@ pub struct BeaconRuntimeState {
     pub storage_key: Secret32,
     pub store: Arc<dyn BeaconStore>,
     pub audit: Arc<dyn AuditSink>,
+    pub audit_signer: Arc<ChainedAuditSigner>,
     pub asn_resolver: Arc<dyn AsnResolver>,
     pub rate_limiter: Arc<MonotonicRateLimiter>,
     pub challenges: Arc<Mutex<BeaconChallengeTable>>,
@@ -120,12 +124,18 @@ impl BeaconRuntimeState {
         audit: Arc<dyn AuditSink>,
         asn_resolver: Arc<dyn AsnResolver>,
     ) -> Self {
+        let existing_audits = store.list_audits().unwrap_or_default();
+        let audit_signer = Arc::new(ChainedAuditSigner::from_existing(
+            beacon_sk.clone(),
+            &existing_audits,
+        ));
         Self {
             beacon_id,
             beacon_sk,
             storage_key,
             store,
             audit,
+            audit_signer,
             asn_resolver,
             rate_limiter: Arc::new(MonotonicRateLimiter::new(Duration::from_secs(60), 120)),
             challenges: Arc::new(Mutex::new(BeaconChallengeTable::new(DEFAULT_CHALLENGE_TTL))),
@@ -140,8 +150,9 @@ impl BeaconRuntimeState {
     }
 
     pub fn record_audit(&self, event: AuditEvent) {
-        let _ = self.store.append_audit(&event);
-        self.audit.record(event);
+        let sealed = self.audit_signer.seal(event);
+        let _ = self.store.append_audit(&sealed);
+        self.audit.record(sealed);
     }
 }
 
@@ -151,6 +162,17 @@ pub fn build_router(state: Arc<BeaconRuntimeState>) -> Router {
         .route("/v1/admin/enroll", post(admin::enroll_handler))
         .route("/v1/admin/rotate", post(admin::rotate_handler))
         .route("/v1/admin/revoke", post(admin::revoke_handler))
+        .route("/v1/admin/panic/arm", post(admin::panic_arm_handler))
+        .route("/v1/admin/panic/clear", post(admin::panic_clear_handler))
+        .route(
+            "/v1/admin/clients/reauthorize",
+            post(admin::reauthorize_handler),
+        )
+        .route(
+            "/v1/admin/policy/duress",
+            post(admin::duress_policy_handler),
+        )
+        .route("/v1/admin/audit/export", get(admin::audit_export_handler))
         .with_state(state)
 }
 

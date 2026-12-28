@@ -34,6 +34,7 @@ pub struct SpawnedBeacon {
     pub beacon_pk: VerifyingKey,
     pub store: Arc<InMemoryBeaconStore>,
     pub audit: Arc<MemoryAuditSink>,
+    pub state: Arc<BeaconRuntimeState>,
     pub handle: tokio::task::JoinHandle<()>,
 }
 
@@ -126,6 +127,8 @@ impl TestRig {
             retry_budget_secs: 180,
             lockout_threshold: 5,
             lockout_cooldown_secs: None,
+            soft_fail_lockout_threshold: None,
+            soft_fail_dedup_window_secs: 300,
             duress_config: Default::default(),
         };
 
@@ -136,6 +139,7 @@ impl TestRig {
         let client_rec = ClientIdentity {
             client_id,
             display_name: "test-host-1".to_string(),
+            client_group: None,
             client_ed25519_pk: client_pk,
             tpm_ak_pk: None,
             expected_hardware: ExpectedHardwareProfile {
@@ -148,6 +152,8 @@ impl TestRig {
             status: ClientStatus::Active,
             strike_count: 0,
             locked_out_at_monotonic_ms: None,
+            soft_fail_count: 0,
+            last_soft_fail_monotonic_ms: None,
             share_epoch: 1,
             duress_panic_armed: false,
             created_at_utc: "2026-12-26T00:00:00Z".to_string(),
@@ -179,6 +185,7 @@ impl TestRig {
                 .upsert_client(BeaconClientRecord {
                     client_id,
                     beacon_id: beacon_id.clone(),
+                    client_group: None,
                     client_ed25519_pk: client_pk,
                     allowed_asns: vec![allowed_asn],
                     allowed_cidrs: vec![],
@@ -229,8 +236,9 @@ impl TestRig {
             );
             b_state.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
 
+            let b_state = Arc::new(b_state);
             let (addr, handle) =
-                spawn_beacon_http("127.0.0.1:0".parse().unwrap(), Arc::new(b_state))
+                spawn_beacon_http("127.0.0.1:0".parse().unwrap(), Arc::clone(&b_state))
                     .await
                     .unwrap();
             let exchange_url = format!("http://{addr}/v1/beacon/exchange");
@@ -251,6 +259,7 @@ impl TestRig {
                 beacon_pk: b_pk,
                 store: b_store,
                 audit: b_audit,
+                state: b_state,
                 handle,
             });
         }

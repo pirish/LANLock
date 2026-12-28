@@ -15,8 +15,8 @@ use lanlock_proto::{
 use crate::{
     audit::{AuditOutcome, QuorumEvalSummary, SignalEvalSummary, SignalStatus},
     model::{
-        AttestationPolicy, ClientIdentity, ClientStatus, DuressAction, RuleMode, SignalCategory,
-        SignalKey, SignalRule,
+        AttestationPolicy, ClientIdentity, ClientStatus, DuressAction, DuressMode,
+        PanicStateRecord, PolicyVerdict, RuleMode, SignalCategory, SignalKey, SignalRule,
     },
     ratelimit::cooldown_elapsed,
 };
@@ -54,6 +54,7 @@ pub struct PolicyEvalContext<'a> {
     pub canary_pks: &'a HashMap<String, VerifyingKey>,
     pub tpm_verifier: Option<&'a dyn TpmQuoteVerifier>,
     pub now_monotonic_ms: u64,
+    pub active_panic: Option<&'a PanicStateRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,13 +74,45 @@ pub enum PolicyDecision {
 
 #[derive(Debug, Clone)]
 pub struct PolicyEvalResult {
+    pub verdict: PolicyVerdict,
     pub decision: PolicyDecision,
+    pub trigger_source: Option<String>,
     pub signal_results: Vec<SignalEvalSummary>,
     pub quorum_results: Vec<QuorumEvalSummary>,
     pub cleared_cooldown: bool,
 }
 
-/// Deterministic 4-category policy evaluator implementing `contracts/attestation-policy-schema.md`.
+/// Apply optional boot-deduplicated `SOFT_FAIL` lockout tracking (`FR-019`, Clarifications Q3).
+///
+/// - When `threshold` is `None` (default), returns `false` and leaves `soft_fail_count` untouched.
+/// - When `threshold` is `Some(max_sf)`, retries within `dedup_window_secs` of `last_soft_fail_ms`
+///   are deduplicated as a single boot attempt. Returns `true` iff `soft_fail_count >= max_sf`,
+///   signaling a strictly non-destructive transition to `PolicyVerdict::Lockout`.
+pub fn apply_soft_fail_dedup(
+    soft_fail_count: &mut u32,
+    last_soft_fail_ms: &mut Option<u64>,
+    now_ms: u64,
+    threshold: Option<u32>,
+    dedup_window_secs: u32,
+) -> bool {
+    let Some(max_sf) = threshold else {
+        return false;
+    };
+    if max_sf == 0 {
+        return false;
+    }
+    let window_ms = (dedup_window_secs as u64).saturating_mul(1000);
+    let within_window = last_soft_fail_ms
+        .map(|prev| now_ms.saturating_sub(prev) < window_ms)
+        .unwrap_or(false);
+    if !within_window {
+        *soft_fail_count = soft_fail_count.saturating_add(1);
+        *last_soft_fail_ms = Some(now_ms);
+    }
+    *soft_fail_count >= max_sf
+}
+
+/// Deterministic 4-tier policy evaluator implementing `contracts/policy-verdict-and-hostile-rules.md`.
 pub fn evaluate_policy(
     client: &ClientIdentity,
     policy: &AttestationPolicy,
@@ -87,16 +120,69 @@ pub fn evaluate_policy(
     ctx: &PolicyEvalContext<'_>,
 ) -> PolicyEvalResult {
     let mut cleared_cooldown = false;
+    let effective_duress_mode = policy.duress_config.effective_mode();
 
-    // 1. Pre-Evaluation Lifecycle Checks
+    // 1. Pre-Evaluation Lifecycle & Scoped Panic Checks
     if client.status == ClientStatus::Revoked {
         return PolicyEvalResult {
+            verdict: PolicyVerdict::Lockout,
             decision: PolicyDecision::Deny {
                 reason: ReasonCode::ClientRevoked,
                 outcome: AuditOutcome::DenyRevoked,
                 failed_categories: vec![],
                 retry_after_secs: None,
             },
+            trigger_source: Some("client_revoked".to_string()),
+            signal_results: vec![],
+            quorum_results: vec![],
+            cleared_cooldown,
+        };
+    }
+
+    // Active scoped panic (Global / Group / Client) OR legacy per-client duress_panic_armed
+    let panic_source = ctx
+        .active_panic
+        .filter(|p| p.armed)
+        .map(|p| format!("admin_panic:{}", p.scope_key))
+        .or_else(|| {
+            if client.duress_panic_armed && client.status == ClientStatus::DuressArmed {
+                Some(format!("admin_panic:client:{}", client.client_id))
+            } else {
+                None
+            }
+        });
+
+    if let Some(src) = panic_source {
+        if effective_duress_mode != DuressMode::FailClosedOnly
+            && policy.duress_config.trigger_on_admin_panic
+        {
+            let action = match effective_duress_mode {
+                DuressMode::WipeAllSlots => DuressAction::WipeAllKeyslots,
+                DuressMode::WipeAutounlockSlot => DuressAction::RevokeAutoSlot,
+                DuressMode::FailClosedOnly => unreachable!(),
+            };
+            return PolicyEvalResult {
+                verdict: PolicyVerdict::Duress,
+                decision: PolicyDecision::Duress {
+                    reason: ReasonCode::AdminPanicActive,
+                    action,
+                },
+                trigger_source: Some(src),
+                signal_results: vec![],
+                quorum_results: vec![],
+                cleared_cooldown,
+            };
+        }
+        // FailClosedOnly client under active panic: non-destructive LOCKOUT (share blocked, zero wipe)
+        return PolicyEvalResult {
+            verdict: PolicyVerdict::Lockout,
+            decision: PolicyDecision::Deny {
+                reason: ReasonCode::AdminPanicActive,
+                outcome: AuditOutcome::DenyLockedOut,
+                failed_categories: vec![],
+                retry_after_secs: None,
+            },
+            trigger_source: Some(src),
             signal_results: vec![],
             quorum_results: vec![],
             cleared_cooldown,
@@ -112,33 +198,19 @@ pub fn evaluate_policy(
             cleared_cooldown = true;
         } else {
             return PolicyEvalResult {
+                verdict: PolicyVerdict::Lockout,
                 decision: PolicyDecision::Deny {
                     reason: ReasonCode::ClientLockedOut,
                     outcome: AuditOutcome::DenyLockedOut,
                     failed_categories: vec![],
                     retry_after_secs: None,
                 },
+                trigger_source: Some("client_locked_out".to_string()),
                 signal_results: vec![],
                 quorum_results: vec![],
                 cleared_cooldown,
             };
         }
-    }
-
-    if client.duress_panic_armed
-        && client.status == ClientStatus::DuressArmed
-        && policy.duress_config.enabled
-        && policy.duress_config.trigger_on_admin_panic
-    {
-        return PolicyEvalResult {
-            decision: PolicyDecision::Duress {
-                reason: ReasonCode::AdminPanicActive,
-                action: policy.duress_config.action,
-            },
-            signal_results: vec![],
-            quorum_results: vec![],
-            cleared_cooldown,
-        };
     }
 
     // 2. Cryptographic verification of external receipts, canaries, and optional TPM quote
@@ -177,9 +249,11 @@ pub fn evaluate_policy(
     // 3. Evaluate every configured SignalRule
     let mut signal_results = Vec::with_capacity(policy.signal_rules.len());
     let mut status_by_key: HashMap<(SignalCategory, SignalKey), SignalStatus> = HashMap::new();
-    let mut hostile_triggered = false;
+    let mut hostile_signal_count = 0usize;
+    let mut distinct_hostile_categories: HashSet<SignalCategory> = HashSet::new();
     let mut required_mismatch_cats = HashSet::new();
     let mut required_missing_cats = HashSet::new();
+    let mut hardware_failed = false;
 
     for rule in &policy.signal_rules {
         let status = evaluate_rule(rule, bundle, tpm_verified);
@@ -191,7 +265,14 @@ pub fn evaluate_policy(
         status_by_key.insert((rule.category, rule.signal_key), status);
 
         if status == SignalStatus::HostileMatch && rule.mode == RuleMode::HostileIndicator {
-            hostile_triggered = true;
+            hostile_signal_count = hostile_signal_count.saturating_add(1);
+            distinct_hostile_categories.insert(rule.category);
+        }
+        if rule.category == SignalCategory::Hardware
+            && matches!(rule.mode, RuleMode::Required | RuleMode::QuorumMember)
+            && status != SignalStatus::Pass
+        {
+            hardware_failed = true;
         }
         if rule.mode == RuleMode::Required {
             match status {
@@ -230,6 +311,9 @@ pub fn evaluate_policy(
             passed,
         });
         if !passed {
+            if q.category == SignalCategory::Hardware {
+                hardware_failed = true;
+            }
             // Step C vs Step D: if even turning all Missing into Pass cannot meet K, active mismatches caused failure.
             if passed_cnt.saturating_add(missing_cnt) < q.min_matches {
                 quorum_mismatch_cats.insert(q.category.as_code());
@@ -239,22 +323,72 @@ pub fn evaluate_policy(
         }
     }
 
-    // 5. Decision Precedence (Steps A -> E)
-    // Step A: Confirmed hostile duress (strictly opt-in + duress_armed)
-    if hostile_triggered
+    let hardware_identity_verified = !hardware_failed;
+
+    // 5. Four-Tier Decision Precedence (Steps A -> E)
+    // Step A: Confirmed hostile rule evaluation (strictly requires verified hardware identity + opt-in + DuressArmed)
+    if hostile_signal_count > 0
+        && hardware_identity_verified
         && client.status == ClientStatus::DuressArmed
-        && policy.duress_config.enabled
         && policy.duress_config.trigger_on_hostile_indicator
     {
-        return PolicyEvalResult {
-            decision: PolicyDecision::Duress {
-                reason: ReasonCode::HostileIndicatorConfirmed,
-                action: policy.duress_config.action,
-            },
-            signal_results,
-            quorum_results,
-            cleared_cooldown,
-        };
+        match effective_duress_mode {
+            DuressMode::WipeAllSlots => {
+                let min_cats =
+                    policy.duress_config.min_hostile_signals_for_wipe_all.max(2) as usize;
+                if distinct_hostile_categories.len() >= min_cats {
+                    return PolicyEvalResult {
+                        verdict: PolicyVerdict::Duress,
+                        decision: PolicyDecision::Duress {
+                            reason: ReasonCode::HostileIndicatorConfirmed,
+                            action: DuressAction::WipeAllKeyslots,
+                        },
+                        trigger_source: Some(format!(
+                            "hostile_rule:multi_factor({}_categories)",
+                            distinct_hostile_categories.len()
+                        )),
+                        signal_results,
+                        quorum_results,
+                        cleared_cooldown,
+                    };
+                }
+                // FR-020: Single-category hostile match on WipeAllSlots MUST NOT wipe all slots -> non-destructive LOCKOUT
+                let mut cats: Vec<u8> = distinct_hostile_categories
+                    .iter()
+                    .map(|c| c.as_code())
+                    .collect();
+                cats.sort_unstable();
+                return PolicyEvalResult {
+                    verdict: PolicyVerdict::Lockout,
+                    decision: PolicyDecision::Deny {
+                        reason: ReasonCode::PolicySignalMismatch,
+                        outcome: AuditOutcome::DenyLockedOut,
+                        failed_categories: cats,
+                        retry_after_secs: None,
+                    },
+                    trigger_source: Some("hostile_rule:below_multifactor_lockout".to_string()),
+                    signal_results,
+                    quorum_results,
+                    cleared_cooldown,
+                };
+            }
+            DuressMode::WipeAutounlockSlot => {
+                return PolicyEvalResult {
+                    verdict: PolicyVerdict::Duress,
+                    decision: PolicyDecision::Duress {
+                        reason: ReasonCode::HostileIndicatorConfirmed,
+                        action: DuressAction::RevokeAutoSlot,
+                    },
+                    trigger_source: Some(format!(
+                        "hostile_rule:revoke_auto({hostile_signal_count}_signals)"
+                    )),
+                    signal_results,
+                    quorum_results,
+                    cleared_cooldown,
+                };
+            }
+            DuressMode::FailClosedOnly => {}
+        }
     }
 
     // Step B: Active required mismatch
@@ -262,12 +396,14 @@ pub fn evaluate_policy(
         let mut cats: Vec<u8> = required_mismatch_cats.into_iter().collect();
         cats.sort_unstable();
         return PolicyEvalResult {
+            verdict: PolicyVerdict::SoftFail,
             decision: PolicyDecision::Deny {
                 reason: ReasonCode::PolicySignalMismatch,
                 outcome: AuditOutcome::DenyPolicyMismatch,
                 failed_categories: cats,
                 retry_after_secs: None,
             },
+            trigger_source: Some("policy_signal_mismatch".to_string()),
             signal_results,
             quorum_results,
             cleared_cooldown,
@@ -279,29 +415,55 @@ pub fn evaluate_policy(
         let mut cats: Vec<u8> = quorum_mismatch_cats.into_iter().collect();
         cats.sort_unstable();
         return PolicyEvalResult {
+            verdict: PolicyVerdict::SoftFail,
             decision: PolicyDecision::Deny {
                 reason: ReasonCode::PolicyQuorumNotMetMismatch,
                 outcome: AuditOutcome::DenyPolicyMismatch,
                 failed_categories: cats,
                 retry_after_secs: None,
             },
+            trigger_source: Some("policy_quorum_mismatch".to_string()),
             signal_results,
             quorum_results,
             cleared_cooldown,
         };
     }
 
-    // Step D: Transient missing required or quorum signal (NEVER increments strike_count, NEVER triggers duress)
+    // If a hostile indicator matched on a non-armed / fail_closed_only / unverified-HW client, deny safely (never ALLOW!)
+    if hostile_signal_count > 0 {
+        let mut cats: Vec<u8> = distinct_hostile_categories
+            .iter()
+            .map(|c| c.as_code())
+            .collect();
+        cats.sort_unstable();
+        return PolicyEvalResult {
+            verdict: PolicyVerdict::SoftFail,
+            decision: PolicyDecision::Deny {
+                reason: ReasonCode::PolicySignalMismatch,
+                outcome: AuditOutcome::DenyPolicyMismatch,
+                failed_categories: cats,
+                retry_after_secs: None,
+            },
+            trigger_source: Some("hostile_indicator_non_duress_deny".to_string()),
+            signal_results,
+            quorum_results,
+            cleared_cooldown,
+        };
+    }
+
+    // Step D: Transient missing required or quorum signal (NEVER triggers duress; soft-fail lockout opt-in only)
     if !required_missing_cats.is_empty() {
         let mut cats: Vec<u8> = required_missing_cats.into_iter().collect();
         cats.sort_unstable();
         return PolicyEvalResult {
+            verdict: PolicyVerdict::SoftFail,
             decision: PolicyDecision::Deny {
                 reason: ReasonCode::PolicyMissingSignal,
                 outcome: AuditOutcome::DenyTransientMissing,
                 failed_categories: cats,
                 retry_after_secs: Some(2),
             },
+            trigger_source: Some("transient_missing_signal".to_string()),
             signal_results,
             quorum_results,
             cleared_cooldown,
@@ -312,12 +474,14 @@ pub fn evaluate_policy(
         let mut cats: Vec<u8> = quorum_missing_cats.into_iter().collect();
         cats.sort_unstable();
         return PolicyEvalResult {
+            verdict: PolicyVerdict::SoftFail,
             decision: PolicyDecision::Deny {
                 reason: ReasonCode::PolicyQuorumNotMetMissing,
                 outcome: AuditOutcome::DenyTransientMissing,
                 failed_categories: cats,
                 retry_after_secs: Some(2),
             },
+            trigger_source: Some("transient_missing_quorum".to_string()),
             signal_results,
             quorum_results,
             cleared_cooldown,
@@ -326,7 +490,9 @@ pub fn evaluate_policy(
 
     // Step E: Allow
     PolicyEvalResult {
+        verdict: PolicyVerdict::Allow,
         decision: PolicyDecision::Allow,
+        trigger_source: None,
         signal_results,
         quorum_results,
         cleared_cooldown,
@@ -335,12 +501,14 @@ pub fn evaluate_policy(
 
 fn auth_fail_result(cleared_cooldown: bool) -> PolicyEvalResult {
     PolicyEvalResult {
+        verdict: PolicyVerdict::SoftFail,
         decision: PolicyDecision::Deny {
             reason: ReasonCode::AuthFailed,
             outcome: AuditOutcome::DenyAuthFailed,
             failed_categories: vec![],
             retry_after_secs: None,
         },
+        trigger_source: Some("attestation_crypto_auth_failed".to_string()),
         signal_results: vec![],
         quorum_results: vec![],
         cleared_cooldown,
@@ -513,5 +681,181 @@ fn normalize_asn(raw: &str) -> String {
         format!("AS{num}")
     } else {
         format!("AS{trimmed}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::DuressPolicyConfig;
+    use lanlock_proto::messages::{HardwareSignals, LocalLanSignals};
+    use uuid::Uuid;
+
+    fn sample_client(status: ClientStatus) -> ClientIdentity {
+        ClientIdentity {
+            client_id: Uuid::new_v4(),
+            display_name: "unit-host".to_string(),
+            client_group: Some("rack-a".to_string()),
+            client_ed25519_pk: [1u8; 32],
+            tpm_ak_pk: None,
+            expected_hardware: Default::default(),
+            policy_id: Uuid::new_v4(),
+            status,
+            strike_count: 0,
+            locked_out_at_monotonic_ms: None,
+            soft_fail_count: 0,
+            last_soft_fail_monotonic_ms: None,
+            share_epoch: 1,
+            duress_panic_armed: false,
+            created_at_utc: "2026-12-27T00:00:00Z".to_string(),
+            updated_at_utc: "2026-12-27T00:00:00Z".to_string(),
+        }
+    }
+
+    fn sample_bundle(client_id: Uuid, gw_mac: Option<&str>, dmi_ok: bool) -> AttestationBundle {
+        AttestationBundle {
+            client_id: *client_id.as_bytes(),
+            server_nonce: [7u8; 32],
+            enrolled_interface: "eth0".to_string(),
+            hardware: HardwareSignals {
+                dmi_product_uuid: Some(if dmi_ok { "dmi-ok" } else { "dmi-bad" }.to_string()),
+                dmi_board_serial: None,
+                luks_volume_uuids: vec!["vol-1".to_string()],
+                nic_mac: Some("02:00:00:00:00:01".to_string()),
+                tpm_quote: None,
+            },
+            local_lan: LocalLanSignals {
+                ipv4_cidrs: vec!["10.0.0.2/24".to_string()],
+                ipv6_cidrs: vec![],
+                gateway_ip: Some("10.0.0.1".to_string()),
+                gateway_mac: gw_mac.map(str::to_string),
+                ntp_probes: vec![],
+                dns_resolvers: vec![],
+                lan_peers: vec![],
+            },
+            external_net: vec![],
+            offsite_canaries: vec![],
+        }
+    }
+
+    #[test]
+    fn soft_fail_dedup_disabled_by_default_and_deduplicates_boot_retries_when_enabled() {
+        let mut cnt = 0;
+        let mut last = None;
+        // Default None never increments
+        for t in [1_000u64, 500_000, 1_000_000] {
+            assert!(!apply_soft_fail_dedup(&mut cnt, &mut last, t, None, 300));
+            assert_eq!(cnt, 0);
+        }
+
+        // Enabled threshold=3 with 300s dedup window
+        // Boot 1: 4 retries within 60s count as 1 strike
+        assert!(!apply_soft_fail_dedup(
+            &mut cnt,
+            &mut last,
+            1_000,
+            Some(3),
+            300
+        ));
+        assert!(!apply_soft_fail_dedup(
+            &mut cnt,
+            &mut last,
+            10_000,
+            Some(3),
+            300
+        ));
+        assert!(!apply_soft_fail_dedup(
+            &mut cnt,
+            &mut last,
+            60_000,
+            Some(3),
+            300
+        ));
+        assert_eq!(cnt, 1);
+
+        // Boot 2: after 300s window -> strike 2
+        assert!(!apply_soft_fail_dedup(
+            &mut cnt,
+            &mut last,
+            302_000,
+            Some(3),
+            300
+        ));
+        assert_eq!(cnt, 2);
+
+        // Boot 3: after another 300s -> strike 3 triggers non-destructive Lockout
+        assert!(apply_soft_fail_dedup(
+            &mut cnt,
+            &mut last,
+            605_000,
+            Some(3),
+            300
+        ));
+        assert_eq!(cnt, 3);
+    }
+
+    #[test]
+    fn hostile_wipe_all_requires_verified_hw_and_two_distinct_categories() {
+        let client = sample_client(ClientStatus::DuressArmed);
+        let mut policy = AttestationPolicy {
+            signal_rules: vec![
+                SignalRule {
+                    category: SignalCategory::Hardware,
+                    signal_key: SignalKey::DmiProductUuid,
+                    mode: RuleMode::Required,
+                    allowed_values: vec!["dmi-ok".to_string()],
+                    hostile_values: vec![],
+                },
+                SignalRule {
+                    category: SignalCategory::LocalLan,
+                    signal_key: SignalKey::GatewayMac,
+                    mode: RuleMode::HostileIndicator,
+                    allowed_values: vec![],
+                    hostile_values: vec!["66:66:66:66:66:66".to_string()],
+                },
+            ],
+            duress_config: DuressPolicyConfig {
+                mode: DuressMode::WipeAllSlots,
+                enabled: true,
+                action: DuressAction::WipeAllKeyslots,
+                trigger_on_hostile_indicator: true,
+                ..DuressPolicyConfig::default()
+            },
+            ..AttestationPolicy::default()
+        };
+
+        let empty_pks = HashMap::new();
+        let ctx = PolicyEvalContext {
+            beacon_pks: &empty_pks,
+            canary_pks: &empty_pks,
+            tpm_verifier: None,
+            now_monotonic_ms: 1000,
+            active_panic: None,
+        };
+
+        // 1. Single hostile category on WipeAllSlots MUST downgrade to Lockout (never WipeAllKeyslots!)
+        let b_one = sample_bundle(client.client_id, Some("66:66:66:66:66:66"), true);
+        let res_one = evaluate_policy(&client, &policy, &b_one, &ctx);
+        assert_eq!(res_one.verdict, PolicyVerdict::Lockout);
+        assert!(matches!(res_one.decision, PolicyDecision::Deny { .. }));
+
+        // 2. Unverified hardware + hostile signal on WipeAutounlockSlot MUST NOT emit Duress!
+        policy.duress_config.mode = DuressMode::WipeAutounlockSlot;
+        policy.duress_config.action = DuressAction::RevokeAutoSlot;
+        let b_bad_hw = sample_bundle(client.client_id, Some("66:66:66:66:66:66"), false);
+        let res_bad_hw = evaluate_policy(&client, &policy, &b_bad_hw, &ctx);
+        assert_eq!(res_bad_hw.verdict, PolicyVerdict::SoftFail);
+        assert!(matches!(res_bad_hw.decision, PolicyDecision::Deny { .. }));
+
+        // 3. Verified hardware + 1 hostile signal on WipeAutounlockSlot emits Duress(RevokeAutoSlot)
+        let res_ok_hw = evaluate_policy(&client, &policy, &b_one, &ctx);
+        assert_eq!(res_ok_hw.verdict, PolicyVerdict::Duress);
+        assert!(matches!(
+            res_ok_hw.decision,
+            PolicyDecision::Duress {
+                action: DuressAction::RevokeAutoSlot,
+                ..
+            }
+        ));
     }
 }

@@ -199,6 +199,7 @@ async fn test_opt_in_server_hostile_duress_beacon_panic_duress_and_forged_reject
         trigger_on_hostile_indicator: true,
         trigger_on_admin_panic: true,
         trigger_on_deadman_escalation: false,
+        ..DuressPolicyConfig::default()
     };
     rig.server_store.upsert_policy(policy).unwrap();
 

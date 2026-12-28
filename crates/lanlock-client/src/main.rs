@@ -7,7 +7,7 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use lanlock_client::{
-    askpass::{build_runtime_config, run_askpass_agent, AskpassOutcome},
+    askpass::{build_runtime_config, run_askpass_agent_live, AskpassOutcome},
     orchestrator::{run_unlock_orchestrator, UnlockOutcome},
     EXIT_DURESS_VERIFIED, EXIT_FALLBACK_CONSOLE,
 };
@@ -125,7 +125,7 @@ async fn main() -> ExitCode {
             };
             let canary = build_canary_collector(&bundle);
 
-            match run_askpass_agent(
+            match run_askpass_agent_live(
                 &bundle,
                 &ask_dir,
                 &http,
@@ -143,9 +143,13 @@ async fn main() -> ExitCode {
                 | AskpassOutcome::NoMatchingPrompts
                 | AskpassOutcome::ManualOverride
                 | AskpassOutcome::FallbackConsole { .. } => ExitCode::SUCCESS,
-                AskpassOutcome::DuressExecuted { action, .. } => {
+                AskpassOutcome::DuressExecuted {
+                    action,
+                    post_action,
+                    ..
+                } => {
                     eprintln!(
-                        "lanlock-client askpass: executed verified opt-in duress ({action:?})"
+                        "lanlock-client askpass: executed verified opt-in duress ({action:?}, post_action={post_action:?})"
                     );
                     ExitCode::from(EXIT_DURESS_VERIFIED as u8)
                 }

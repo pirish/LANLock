@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::model::{DuressMode, PostDuressAction};
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("config validation failed: {0}")]
@@ -98,6 +100,12 @@ pub struct ClientConfigBundle {
     pub use_beacon_relay: bool,
     #[serde(default)]
     pub allow_duress_execution: bool,
+    /// Local authoritative ceiling on client-side duress execution (`FR-018`). Defaults to `fail_closed_only`.
+    #[serde(default)]
+    pub duress_mode: DuressMode,
+    /// Optional override for post-duress host action (`FR-024`); `None` uses mode-appropriate default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_duress_action: Option<PostDuressAction>,
     #[serde(default = "default_retry_budget_secs")]
     pub retry_budget_secs: u32,
     #[serde(default = "default_backoff_initial_ms")]

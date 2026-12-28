@@ -105,6 +105,7 @@ async fn test_native_rustls_https_beacon_unlock() {
         .upsert_client(BeaconClientRecord {
             client_id: rig.client_id,
             beacon_id: "https-beacon-1".to_string(),
+            client_group: None,
             client_ed25519_pk: rig.client_sk.verifying_key().to_bytes(),
             allowed_asns: vec![7922],
             allowed_cidrs: vec![],

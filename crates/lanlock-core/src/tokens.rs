@@ -16,16 +16,24 @@ pub enum TokenScope {
     Enroll,
     Rotate(Uuid),
     Revoke(Uuid),
+    /// Authenticated panic arm/clear and client re-authorization (`FR-023`).
+    PanicAdmin,
+    /// Authenticated per-client duress/policy update (`FR-018`).
+    PolicyAdmin,
+    /// Authenticated audit log export (`FR-022`).
+    AuditRead,
 }
 
 struct StoredToken {
     scope: TokenScope,
     created: Instant,
     ttl: Duration,
+    reusable: bool,
 }
 
-/// Monotonic single-use SHA-256-hashed enrollment token store (`FR-015`, Prohibited Pattern #5).
-/// Raw bearer tokens are never persisted after issuance and are consumed atomically on first use.
+/// Monotonic SHA-256-hashed admin & enrollment token store (`FR-015`, `FR-018`, `FR-023`).
+/// Raw bearer tokens are never persisted after issuance. Single-use tokens are consumed atomically
+/// on first valid use; bounded session tokens (e.g. `PanicAdmin` / `AuditRead`) remain valid until TTL.
 #[derive(Default)]
 pub struct EnrollmentTokenStore {
     tokens: Mutex<HashMap<[u8; 32], StoredToken>>,
@@ -48,6 +56,20 @@ impl EnrollmentTokenStore {
 
     /// Issue a fresh 32-byte CSPRNG single-use bearer token (returned as 64-char hex).
     pub fn issue(&self, scope: TokenScope, ttl: Duration) -> Zeroizing<String> {
+        self.issue_with_mode(scope, ttl, false)
+    }
+
+    /// Issue a fresh 32-byte CSPRNG reusable TTL-bounded bearer token (for multi-step panic/audit ops).
+    pub fn issue_reusable(&self, scope: TokenScope, ttl: Duration) -> Zeroizing<String> {
+        self.issue_with_mode(scope, ttl, true)
+    }
+
+    fn issue_with_mode(
+        &self,
+        scope: TokenScope,
+        ttl: Duration,
+        reusable: bool,
+    ) -> Zeroizing<String> {
         let mut raw = Zeroizing::new([0u8; 32]);
         OsRng.fill_bytes(raw.as_mut());
         let hash = Self::hash_token(raw.as_ref());
@@ -61,12 +83,13 @@ impl EnrollmentTokenStore {
                 scope,
                 created: now,
                 ttl,
+                reusable,
             },
         );
         Zeroizing::new(hex::encode(raw.as_ref()))
     }
 
-    /// Atomically verify and consume a single-use bearer token matching `expected_scope`.
+    /// Atomically verify (and consume if single-use) a bearer token matching `expected_scope`.
     pub fn consume(&self, bearer_hex: &str, expected_scope: TokenScope) -> bool {
         let Ok(raw) = hex::decode(bearer_hex.trim()) else {
             return false;
@@ -78,14 +101,20 @@ impl EnrollmentTokenStore {
         let mut guard = self.tokens.lock().expect("token store mutex poisoned");
         let now = Instant::now();
         guard.retain(|_, v| now.saturating_duration_since(v.created) <= v.ttl);
-        let matches = guard.get(&hash).is_some_and(|st| {
-            st.scope == expected_scope && now.saturating_duration_since(st.created) <= st.ttl
+        let matched = guard.get(&hash).and_then(|st| {
+            if st.scope == expected_scope && now.saturating_duration_since(st.created) <= st.ttl {
+                Some(st.reusable)
+            } else {
+                None
+            }
         });
-        if matches {
-            guard.remove(&hash);
-            true
-        } else {
-            false
+        match matched {
+            Some(true) => true,
+            Some(false) => {
+                guard.remove(&hash);
+                true
+            }
+            None => false,
         }
     }
 }
@@ -99,13 +128,25 @@ mod tests {
         let store = EnrollmentTokenStore::new();
         let cid = Uuid::new_v4();
         let tok = store.issue(TokenScope::Rotate(cid), Duration::from_secs(60));
-        // Wrong scope rejected without consuming
         assert!(!store.consume(&tok, TokenScope::Enroll));
         assert!(!store.consume(&tok, TokenScope::Revoke(cid)));
-        // Exact scope succeeds once
+        assert!(!store.consume(&tok, TokenScope::PanicAdmin));
         assert!(store.consume(&tok, TokenScope::Rotate(cid)));
-        // Replay rejected
         assert!(!store.consume(&tok, TokenScope::Rotate(cid)));
+    }
+
+    #[test]
+    fn reusable_panic_and_audit_tokens_respect_scope_and_ttl() {
+        let store = EnrollmentTokenStore::new();
+        let panic_tok = store.issue_reusable(TokenScope::PanicAdmin, Duration::from_secs(60));
+        assert!(!store.consume(&panic_tok, TokenScope::PolicyAdmin));
+        assert!(store.consume(&panic_tok, TokenScope::PanicAdmin));
+        assert!(store.consume(&panic_tok, TokenScope::PanicAdmin));
+
+        let audit_tok = store.issue_reusable(TokenScope::AuditRead, Duration::from_millis(20));
+        assert!(store.consume(&audit_tok, TokenScope::AuditRead));
+        std::thread::sleep(Duration::from_millis(35));
+        assert!(!store.consume(&audit_tok, TokenScope::AuditRead));
     }
 
     #[test]

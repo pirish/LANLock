@@ -5,10 +5,10 @@ use std::{
 
 use lanlock_core::{
     audit::{AuditComponent, AuditEvent, AuditOutcome},
-    model::ClientStatus,
-    policy::{evaluate_policy, PolicyDecision, PolicyEvalContext},
+    model::{ClientStatus, PolicyVerdict},
+    policy::{apply_soft_fail_dedup, evaluate_policy, PolicyDecision, PolicyEvalContext},
     ratelimit::{apply_failure_strike, MonotonicRateLimiter},
-    store::decrypt_share_at_rest,
+    store::{active_panic_for_client, decrypt_share_at_rest},
 };
 use lanlock_proto::{
     crypto::{generate_nonce, verifying_key_from_bytes, x25519_generate},
@@ -447,22 +447,34 @@ fn process_attestation_submit(
         beacon_pks.insert(id.clone(), *pk);
     }
 
+    let panic_states = state.store.list_panic_states().unwrap_or_default();
+    let active_panic = active_panic_for_client(
+        &panic_states,
+        &client.client_id,
+        client.client_group.as_deref(),
+    );
+
     let ctx = PolicyEvalContext {
         beacon_pks: &beacon_pks,
         canary_pks: &state.canary_pks,
         tpm_verifier: None,
         now_monotonic_ms: now_ms,
+        active_panic: active_panic.as_ref(),
     };
 
     let eval = evaluate_policy(&client, &policy, &submit.attestation_bundle, &ctx);
 
     if eval.cleared_cooldown {
-        client.status = if policy.duress_config.enabled {
+        client.status = if policy.duress_config.effective_mode()
+            != lanlock_core::model::DuressMode::FailClosedOnly
+        {
             ClientStatus::DuressArmed
         } else {
             ClientStatus::Active
         };
         client.strike_count = 0;
+        client.soft_fail_count = 0;
+        client.last_soft_fail_monotonic_ms = None;
         client.locked_out_at_monotonic_ms = None;
     }
 
@@ -494,6 +506,8 @@ fn process_attestation_submit(
             };
 
             client.strike_count = 0;
+            client.soft_fail_count = 0;
+            client.last_soft_fail_monotonic_ms = None;
             let _ = state.store.upsert_client(client);
 
             let mut ev = AuditEvent::new(
@@ -503,6 +517,7 @@ fn process_attestation_submit(
                 ReasonCode::Ok.as_u16(),
                 now_ms,
             );
+            ev.verdict = Some(PolicyVerdict::Allow);
             ev.signal_results = eval.signal_results;
             ev.quorum_results = eval.quorum_results;
             state.record_audit(ev);
@@ -523,38 +538,90 @@ fn process_attestation_submit(
             failed_categories,
             retry_after_secs,
         } => {
-            // FR-013: transient missing signals never increment strike_count
-            let locked =
-                apply_failure_strike(reason, &mut client.strike_count, policy.lockout_threshold);
-            if locked && client.status != ClientStatus::Revoked {
-                client.status = ClientStatus::LockedOut;
-                client.locked_out_at_monotonic_ms = Some(now_ms);
+            let mut final_verdict = eval.verdict;
+            let mut final_outcome = outcome;
+            let mut final_reason = reason;
+            let mut final_trigger = eval.trigger_source;
+
+            if eval.verdict == PolicyVerdict::Lockout {
+                // Non-destructive server lockout (e.g. FailClosedOnly panic or single-signal hostile downgrade)
+                if client.status != ClientStatus::Revoked {
+                    client.status = ClientStatus::LockedOut;
+                    client.locked_out_at_monotonic_ms = Some(now_ms);
+                }
+            } else if outcome == AuditOutcome::DenyTransientMissing {
+                // FR-019: transient missing NEVER increments strike_count; optional boot-deduplicated soft-fail lockout
+                let sf_locked = apply_soft_fail_dedup(
+                    &mut client.soft_fail_count,
+                    &mut client.last_soft_fail_monotonic_ms,
+                    now_ms,
+                    policy.soft_fail_lockout_threshold,
+                    policy.soft_fail_dedup_window_secs,
+                );
+                if sf_locked && client.status != ClientStatus::Revoked {
+                    client.status = ClientStatus::LockedOut;
+                    client.locked_out_at_monotonic_ms = Some(now_ms);
+                    final_verdict = PolicyVerdict::Lockout;
+                    final_outcome = AuditOutcome::DenyLockedOut;
+                    final_reason = ReasonCode::ClientLockedOut;
+                    final_trigger = Some("soft_fail_threshold".to_string());
+                }
+            } else {
+                let locked = apply_failure_strike(
+                    reason,
+                    &mut client.strike_count,
+                    policy.lockout_threshold,
+                );
+                if locked && client.status != ClientStatus::Revoked {
+                    client.status = ClientStatus::LockedOut;
+                    client.locked_out_at_monotonic_ms = Some(now_ms);
+                    final_verdict = PolicyVerdict::Lockout;
+                    final_outcome = AuditOutcome::DenyLockedOut;
+                    final_trigger = Some("strike_threshold".to_string());
+                }
             }
             let _ = state.store.upsert_client(client);
 
             let mut ev = AuditEvent::new(
                 AuditComponent::LanLockServer,
                 Some(client_uuid),
-                outcome,
-                reason.as_u16(),
+                final_outcome,
+                final_reason.as_u16(),
                 now_ms,
             );
+            ev.verdict = Some(final_verdict);
+            ev.trigger_source = final_trigger;
             ev.signal_results = eval.signal_results;
             ev.quorum_results = eval.quorum_results;
             state.record_audit(ev);
 
-            deny_decision(reason, failed_categories, retry_after_secs)
+            let retry = if final_verdict == PolicyVerdict::Lockout {
+                None
+            } else {
+                retry_after_secs
+            };
+            deny_decision(final_reason, failed_categories, retry)
         }
         PolicyDecision::Duress { reason, action } => {
+            // FR-022: Immediately revoke local unlock share on DURESS regardless of client cap negotiation
+            let _ = state.store.delete_local_share(&client_uuid);
+            client.status = ClientStatus::Revoked;
+            client.updated_at_utc = chrono::Utc::now().to_rfc3339();
+            let _ = state.store.upsert_client(client);
+
             if (negotiated_caps & CAP_DURESS_TOKENS) == 0 {
-                // Client did not negotiate duress tokens -> fail closed non-destructively
-                let ev = AuditEvent::new(
+                // Client did not negotiate duress tokens -> share revoked & fail closed non-destructively
+                let mut ev = AuditEvent::new(
                     AuditComponent::LanLockServer,
                     Some(client_uuid),
-                    AuditOutcome::DenyPolicyMismatch,
+                    AuditOutcome::DenyRevoked,
                     reason.as_u16(),
                     now_ms,
                 );
+                ev.verdict = Some(PolicyVerdict::Lockout);
+                ev.trigger_source = eval.trigger_source;
+                ev.signal_results = eval.signal_results;
+                ev.quorum_results = eval.quorum_results;
                 state.record_audit(ev);
                 return deny_decision(reason, vec![], None);
             }
@@ -579,6 +646,8 @@ fn process_attestation_submit(
                 reason.as_u16(),
                 now_ms,
             );
+            ev.verdict = Some(PolicyVerdict::Duress);
+            ev.trigger_source = eval.trigger_source;
             ev.signal_results = eval.signal_results;
             ev.quorum_results = eval.quorum_results;
             ev.duress_action = Some(action);
