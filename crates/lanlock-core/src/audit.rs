@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::model::{DuressAction, PolicyVerdict, SignalCategory, SignalKey};
 
 const AUDIT_SIG_DOMAIN: &[u8] = b"lanlock-audit-v1";
+const AUDIT_CHECKPOINT_DOMAIN: &[u8] = b"lanlock-audit-checkpoint-v1";
 
 pub fn genesis_hash_hex() -> String {
     "0".repeat(64)
@@ -44,6 +45,12 @@ pub enum AuditOutcome {
     PanicCleared,
     ClientReauthorized,
     DuressPolicyChanged,
+    UnauthorizedAdminAccess,
+    AdminLoginSuccess,
+    AdminLoginFailed,
+    AdminCredentialReset,
+    BackupExported,
+    BackupRestored,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +244,67 @@ impl ChainedAuditSigner {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditCheckpoint {
+    pub pruned_through_seq: u64,
+    pub anchor_hash_hex: String,
+    pub pruned_at_utc: String,
+    pub node_signature_hex: String,
+}
+
+impl AuditCheckpoint {
+    fn signing_payload(pruned_through_seq: u64, anchor_hash_bytes: &[u8; 32]) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(AUDIT_CHECKPOINT_DOMAIN.len() + 8 + 32);
+        msg.extend_from_slice(AUDIT_CHECKPOINT_DOMAIN);
+        msg.extend_from_slice(&pruned_through_seq.to_be_bytes());
+        msg.extend_from_slice(anchor_hash_bytes);
+        msg
+    }
+}
+
+/// Sign an `AuditCheckpoint` anchoring the last pruned entry's sequence and hash (`FR-031`).
+pub fn sign_audit_checkpoint(
+    signing_key: &SigningKey,
+    pruned_through_seq: u64,
+    anchor_hash_hex: &str,
+) -> Result<AuditCheckpoint, AuditChainError> {
+    let raw = hex::decode(anchor_hash_hex.trim())
+        .map_err(|_| AuditChainError::InvalidCheckpointSignature)?;
+    let arr: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| AuditChainError::InvalidCheckpointSignature)?;
+    let msg = AuditCheckpoint::signing_payload(pruned_through_seq, &arr);
+    let sig = signing_key.sign(&msg);
+    Ok(AuditCheckpoint {
+        pruned_through_seq,
+        anchor_hash_hex: anchor_hash_hex.to_string(),
+        pruned_at_utc: Utc::now().to_rfc3339(),
+        node_signature_hex: hex::encode(sig.to_bytes()),
+    })
+}
+
+/// Verify an `AuditCheckpoint`'s Ed25519 signature against the issuing node's public key.
+pub fn verify_audit_checkpoint(
+    cp: &AuditCheckpoint,
+    node_pk: &VerifyingKey,
+) -> Result<(), AuditChainError> {
+    let anchor_raw = hex::decode(cp.anchor_hash_hex.trim())
+        .map_err(|_| AuditChainError::InvalidCheckpointSignature)?;
+    let anchor_arr: [u8; 32] = anchor_raw
+        .try_into()
+        .map_err(|_| AuditChainError::InvalidCheckpointSignature)?;
+    let sig_raw = hex::decode(cp.node_signature_hex.trim())
+        .map_err(|_| AuditChainError::InvalidCheckpointSignature)?;
+    let sig_arr: [u8; 64] = sig_raw
+        .try_into()
+        .map_err(|_| AuditChainError::InvalidCheckpointSignature)?;
+    let sig = Signature::from_bytes(&sig_arr);
+    let msg = AuditCheckpoint::signing_payload(cp.pruned_through_seq, &anchor_arr);
+    node_pk
+        .verify(&msg, &sig)
+        .map_err(|_| AuditChainError::InvalidCheckpointSignature)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AuditChainError {
     #[error("sequence gap or mismatch at index {index}: expected seq {expected}, found {found}")]
@@ -253,6 +321,8 @@ pub enum AuditChainError {
     MissingSignature { seq: u64 },
     #[error("invalid Ed25519 node signature at seq {seq}")]
     InvalidSignature { seq: u64 },
+    #[error("invalid or tampered audit pruning checkpoint signature")]
+    InvalidCheckpointSignature,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,8 +337,25 @@ pub fn verify_audit_chain(
     events: &[AuditEvent],
     node_pk: &VerifyingKey,
 ) -> Result<AuditVerifyReport, AuditChainError> {
-    let mut expected_seq = 1u64;
-    let mut expected_prev = genesis_hash_hex();
+    verify_audit_chain_with_checkpoint(events, None, node_pk)
+}
+
+/// Offline verifier supporting SD-card bounded retention via a node-signed `AuditCheckpoint` (`FR-031`).
+pub fn verify_audit_chain_with_checkpoint(
+    events: &[AuditEvent],
+    checkpoint: Option<&AuditCheckpoint>,
+    node_pk: &VerifyingKey,
+) -> Result<AuditVerifyReport, AuditChainError> {
+    let (mut expected_seq, mut expected_prev) = match checkpoint {
+        Some(cp) => {
+            verify_audit_checkpoint(cp, node_pk)?;
+            (
+                cp.pruned_through_seq.saturating_add(1),
+                cp.anchor_hash_hex.clone(),
+            )
+        }
+        None => (1u64, genesis_hash_hex()),
+    };
 
     for (idx, ev) in events.iter().enumerate() {
         if ev.seq != expected_seq {
@@ -451,7 +538,7 @@ mod tests {
         );
 
         // Reordering rejected
-        let reordered = vec![e2, e1, e3];
+        let reordered = vec![e2.clone(), e1.clone(), e3.clone()];
         assert_eq!(
             verify_audit_chain(&reordered, &pk),
             Err(AuditChainError::SequenceMismatch {
@@ -459,6 +546,46 @@ mod tests {
                 expected: 1,
                 found: 2
             })
+        );
+
+        // Signed checkpoint verifies pruned tail [e3] cleanly and rejects tampered checkpoint
+        let sk_cp = generate_ed25519_keypair();
+        let pk_cp = sk_cp.verifying_key();
+        let signer_cp = ChainedAuditSigner::new(sk_cp.clone());
+        let c1 = signer_cp.seal(AuditEvent::new(
+            AuditComponent::LanLockServer,
+            None,
+            AuditOutcome::Allow,
+            0,
+            10,
+        ));
+        let c2 = signer_cp.seal(AuditEvent::new(
+            AuditComponent::LanLockServer,
+            None,
+            AuditOutcome::Allow,
+            0,
+            20,
+        ));
+        let c3 = signer_cp.seal(AuditEvent::new(
+            AuditComponent::LanLockServer,
+            None,
+            AuditOutcome::BackupExported,
+            0,
+            30,
+        ));
+        let cp = sign_audit_checkpoint(&sk_cp, c2.seq, &c2.entry_hash_hex).unwrap();
+        let rep_pruned =
+            verify_audit_chain_with_checkpoint(std::slice::from_ref(&c3), Some(&cp), &pk_cp)
+                .unwrap();
+        assert_eq!(rep_pruned.entries_verified, 1);
+        assert_eq!(rep_pruned.last_seq, 3);
+
+        // Tampered checkpoint rejected
+        let mut bad_cp = cp.clone();
+        bad_cp.pruned_through_seq = c1.seq;
+        assert_eq!(
+            verify_audit_chain_with_checkpoint(&[c3], Some(&bad_cp), &pk_cp),
+            Err(AuditChainError::InvalidCheckpointSignature)
         );
     }
 }

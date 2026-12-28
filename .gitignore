@@ -23,6 +23,7 @@ venv/
 *.pem
 *.crt
 *.luks.hdr
+*.llbak
 *.log
 .env*
 

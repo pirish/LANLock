@@ -172,13 +172,14 @@ pub async fn handle_tcp_session(mut stream: TcpStream, state: Arc<ServerRuntimeS
     let (s_eph_sk, s_eph_pk) = x25519_generate();
     let server_nonce = generate_nonce();
     let mut challenge = ServerChallenge {
-        server_id: state.server_id.clone(),
+        server_id: state.server_id(),
         server_ephemeral_pk: s_eph_pk,
         server_nonce,
         negotiated_caps,
         server_sig: [0u8; 64],
     };
-    if sign_server_challenge(&state.server_sk, &raw_hello, &mut challenge).is_err() {
+    let server_sk = state.server_sk();
+    if sign_server_challenge(&server_sk, &raw_hello, &mut challenge).is_err() {
         return;
     }
     let chal_cbor = match challenge.encode() {
@@ -494,8 +495,9 @@ fn process_attestation_submit(
                     return deny_decision(ReasonCode::EpochMismatch, vec![], None);
                 }
             };
+            let storage_key = state.storage_key();
             let decrypted = match decrypt_share_at_rest(
-                &state.storage_key,
+                &storage_key,
                 &client_uuid,
                 local_share_rec.share_epoch,
                 &local_share_rec.encrypted_share,
@@ -627,8 +629,9 @@ fn process_attestation_submit(
             }
 
             let epoch = state.token_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+            let server_sk = state.server_sk();
             let token = match sign_duress_token(
-                &state.server_sk,
+                &server_sk,
                 action.into(),
                 hello.client_id,
                 pending.client_nonce,

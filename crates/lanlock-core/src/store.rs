@@ -12,7 +12,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
-    audit::AuditEvent,
+    appliance::ApplianceMetaRecord,
+    audit::{AuditCheckpoint, AuditEvent},
     model::{
         AttestationPolicy, BeaconClientRecord, ClientIdentity, LocalSecretShare, PanicStateRecord,
         RegisteredBeaconRelay, RemoteBeaconShare,
@@ -87,11 +88,25 @@ pub fn decrypt_share_at_rest(
     Secret32::from_slice(&pt).map_err(|_| StoreError::Crypto)
 }
 
+/// Complete snapshot of durable server tables used for atomic backup restore (`FR-027`, `FR-028`).
+#[derive(Debug, Clone, Default)]
+pub struct ServerStateSnapshot {
+    pub appliance_meta: Option<ApplianceMetaRecord>,
+    pub policies: Vec<AttestationPolicy>,
+    pub clients: Vec<ClientIdentity>,
+    pub local_shares: Vec<LocalSecretShare>,
+    pub beacon_relays: Vec<RegisteredBeaconRelay>,
+    pub panic_states: Vec<PanicStateRecord>,
+    pub audit_checkpoint: Option<AuditCheckpoint>,
+    pub audit_events: Vec<AuditEvent>,
+}
+
 // ---------- Server StateStore ----------
 
 pub trait ServerStore: Send + Sync {
     fn upsert_policy(&self, policy: AttestationPolicy) -> Result<(), StoreError>;
     fn get_policy(&self, policy_id: &Uuid) -> Result<Option<AttestationPolicy>, StoreError>;
+    fn list_policies(&self) -> Result<Vec<AttestationPolicy>, StoreError>;
 
     fn upsert_client(&self, client: ClientIdentity) -> Result<(), StoreError>;
     fn get_client(&self, client_id: &Uuid) -> Result<Option<ClientIdentity>, StoreError>;
@@ -99,6 +114,7 @@ pub trait ServerStore: Send + Sync {
 
     fn put_local_share(&self, share: LocalSecretShare) -> Result<(), StoreError>;
     fn get_local_share(&self, client_id: &Uuid) -> Result<Option<LocalSecretShare>, StoreError>;
+    fn list_local_shares(&self) -> Result<Vec<LocalSecretShare>, StoreError>;
     fn delete_local_share(&self, client_id: &Uuid) -> Result<(), StoreError>;
 
     fn upsert_beacon_relay(&self, relay: RegisteredBeaconRelay) -> Result<(), StoreError>;
@@ -107,6 +123,7 @@ pub trait ServerStore: Send + Sync {
         beacon_id: &str,
     ) -> Result<Option<RegisteredBeaconRelay>, StoreError>;
     fn list_beacon_relays(&self) -> Result<Vec<RegisteredBeaconRelay>, StoreError>;
+    fn delete_beacon_relay(&self, beacon_id: &str) -> Result<(), StoreError>;
 
     fn upsert_panic_state(&self, record: PanicStateRecord) -> Result<(), StoreError>;
     fn get_panic_state(&self, scope_key: &str) -> Result<Option<PanicStateRecord>, StoreError>;
@@ -114,6 +131,18 @@ pub trait ServerStore: Send + Sync {
 
     fn append_audit(&self, event: &AuditEvent) -> Result<(), StoreError>;
     fn list_audits(&self) -> Result<Vec<AuditEvent>, StoreError>;
+    fn get_audit_checkpoint(&self) -> Result<Option<AuditCheckpoint>, StoreError>;
+    fn prune_audits_keep_newest(
+        &self,
+        keep_newest: usize,
+        checkpoint: AuditCheckpoint,
+    ) -> Result<usize, StoreError>;
+
+    fn get_appliance_meta(&self) -> Result<Option<ApplianceMetaRecord>, StoreError>;
+    fn upsert_appliance_meta(&self, meta: ApplianceMetaRecord) -> Result<(), StoreError>;
+
+    /// Atomically replace all server tables from a validated backup snapshot (`FR-028`, `SC-012`).
+    fn replace_all_state(&self, snapshot: ServerStateSnapshot) -> Result<(), StoreError>;
 }
 
 /// Find the highest-specificity armed panic record matching `(client_id, client_group)`:
@@ -147,11 +176,13 @@ pub fn active_panic_for_client(
 
 #[derive(Default)]
 struct InMemoryServerInner {
+    appliance_meta: Option<ApplianceMetaRecord>,
     policies: HashMap<Uuid, AttestationPolicy>,
     clients: HashMap<Uuid, ClientIdentity>,
     shares: HashMap<Uuid, LocalSecretShare>,
     relays: HashMap<String, RegisteredBeaconRelay>,
     panics: HashMap<String, PanicStateRecord>,
+    audit_checkpoint: Option<AuditCheckpoint>,
     audits: Vec<AuditEvent>,
 }
 
@@ -182,6 +213,17 @@ impl ServerStore for InMemoryServerStore {
 
     fn get_policy(&self, policy_id: &Uuid) -> Result<Option<AttestationPolicy>, StoreError> {
         Ok(self.inner.lock().unwrap().policies.get(policy_id).cloned())
+    }
+
+    fn list_policies(&self) -> Result<Vec<AttestationPolicy>, StoreError> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .policies
+            .values()
+            .cloned()
+            .collect())
     }
 
     fn upsert_client(&self, client: ClientIdentity) -> Result<(), StoreError> {
@@ -221,6 +263,17 @@ impl ServerStore for InMemoryServerStore {
         Ok(self.inner.lock().unwrap().shares.get(client_id).cloned())
     }
 
+    fn list_local_shares(&self) -> Result<Vec<LocalSecretShare>, StoreError> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .shares
+            .values()
+            .cloned()
+            .collect())
+    }
+
     fn delete_local_share(&self, client_id: &Uuid) -> Result<(), StoreError> {
         self.inner.lock().unwrap().shares.remove(client_id);
         Ok(())
@@ -251,6 +304,11 @@ impl ServerStore for InMemoryServerStore {
             .values()
             .cloned()
             .collect())
+    }
+
+    fn delete_beacon_relay(&self, beacon_id: &str) -> Result<(), StoreError> {
+        self.inner.lock().unwrap().relays.remove(beacon_id);
+        Ok(())
     }
 
     fn upsert_panic_state(&self, record: PanicStateRecord) -> Result<(), StoreError> {
@@ -284,6 +342,68 @@ impl ServerStore for InMemoryServerStore {
 
     fn list_audits(&self) -> Result<Vec<AuditEvent>, StoreError> {
         Ok(self.inner.lock().unwrap().audits.clone())
+    }
+
+    fn get_audit_checkpoint(&self) -> Result<Option<AuditCheckpoint>, StoreError> {
+        Ok(self.inner.lock().unwrap().audit_checkpoint.clone())
+    }
+
+    fn prune_audits_keep_newest(
+        &self,
+        keep_newest: usize,
+        checkpoint: AuditCheckpoint,
+    ) -> Result<usize, StoreError> {
+        let mut inner = self.inner.lock().unwrap();
+        let len = inner.audits.len();
+        if len <= keep_newest {
+            return Ok(0);
+        }
+        let drop_cnt = len - keep_newest;
+        inner.audits.drain(0..drop_cnt);
+        inner.audit_checkpoint = Some(checkpoint);
+        Ok(drop_cnt)
+    }
+
+    fn get_appliance_meta(&self) -> Result<Option<ApplianceMetaRecord>, StoreError> {
+        Ok(self.inner.lock().unwrap().appliance_meta.clone())
+    }
+
+    fn upsert_appliance_meta(&self, meta: ApplianceMetaRecord) -> Result<(), StoreError> {
+        self.inner.lock().unwrap().appliance_meta = Some(meta);
+        Ok(())
+    }
+
+    fn replace_all_state(&self, snapshot: ServerStateSnapshot) -> Result<(), StoreError> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.appliance_meta = snapshot.appliance_meta;
+        inner.policies = snapshot
+            .policies
+            .into_iter()
+            .map(|p| (p.policy_id, p))
+            .collect();
+        inner.clients = snapshot
+            .clients
+            .into_iter()
+            .map(|c| (c.client_id, c))
+            .collect();
+        inner.shares = snapshot
+            .local_shares
+            .into_iter()
+            .map(|s| (s.client_id, s))
+            .collect();
+        inner.relays = snapshot
+            .beacon_relays
+            .into_iter()
+            .map(|r| (r.beacon_id.clone(), r))
+            .collect();
+        inner.panics = snapshot
+            .panic_states
+            .into_iter()
+            .map(|p| (p.scope_key.clone(), p))
+            .collect();
+        inner.audit_checkpoint = snapshot.audit_checkpoint;
+        inner.audits = snapshot.audit_events;
+        Ok(())
     }
 }
 
@@ -327,6 +447,14 @@ impl SqliteServerStore {
                 scope_key TEXT PRIMARY KEY,
                 json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS appliance_meta (
+                singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS audit_checkpoint (
+                singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                json TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS audit_events (
                 event_id TEXT PRIMARY KEY,
                 json TEXT NOT NULL
@@ -362,6 +490,17 @@ impl ServerStore for SqliteServerStore {
         raw.map(|s| serde_json::from_str(&s))
             .transpose()
             .map_err(Into::into)
+    }
+
+    fn list_policies(&self) -> Result<Vec<AttestationPolicy>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT json FROM policies")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
     }
 
     fn upsert_client(&self, client: ClientIdentity) -> Result<(), StoreError> {
@@ -451,6 +590,38 @@ impl ServerStore for SqliteServerStore {
         Ok(())
     }
 
+    fn list_local_shares(&self) -> Result<Vec<LocalSecretShare>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT client_id, share_epoch, encrypted_share, storage_nonce FROM local_shares",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (cid_str, epoch, encrypted_share, nonce_vec) = row?;
+            let client_id = Uuid::parse_str(&cid_str).map_err(|_| StoreError::Crypto)?;
+            if nonce_vec.len() != 12 {
+                return Err(StoreError::Crypto);
+            }
+            let mut storage_nonce = [0u8; 12];
+            storage_nonce.copy_from_slice(&nonce_vec);
+            out.push(LocalSecretShare {
+                client_id,
+                share_epoch: epoch as u64,
+                encrypted_share,
+                storage_nonce,
+            });
+        }
+        Ok(out)
+    }
+
     fn upsert_beacon_relay(&self, relay: RegisteredBeaconRelay) -> Result<(), StoreError> {
         let json = serde_json::to_string(&relay)?;
         self.conn.lock().unwrap().execute(
@@ -488,6 +659,14 @@ impl ServerStore for SqliteServerStore {
             out.push(serde_json::from_str(&r?)?);
         }
         Ok(out)
+    }
+
+    fn delete_beacon_relay(&self, beacon_id: &str) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "DELETE FROM beacon_relays WHERE beacon_id = ?1",
+            params![beacon_id],
+        )?;
+        Ok(())
     }
 
     fn upsert_panic_state(&self, record: PanicStateRecord) -> Result<(), StoreError> {
@@ -544,6 +723,149 @@ impl ServerStore for SqliteServerStore {
             out.push(serde_json::from_str(&r?)?);
         }
         Ok(out)
+    }
+
+    fn get_audit_checkpoint(&self) -> Result<Option<AuditCheckpoint>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT json FROM audit_checkpoint WHERE singleton_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    fn prune_audits_keep_newest(
+        &self,
+        keep_newest: usize,
+        checkpoint: AuditCheckpoint,
+    ) -> Result<usize, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let total: i64 = tx.query_row("SELECT COUNT(*) FROM audit_events", [], |r| r.get(0))?;
+        if (total as usize) <= keep_newest {
+            return Ok(0);
+        }
+        let drop_cnt = (total as usize) - keep_newest;
+        tx.execute(
+            "DELETE FROM audit_events WHERE rowid IN (SELECT rowid FROM audit_events ORDER BY rowid ASC LIMIT ?1)",
+            params![drop_cnt as i64],
+        )?;
+        let cp_json = serde_json::to_string(&checkpoint)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO audit_checkpoint (singleton_id, json) VALUES (1, ?1)",
+            params![cp_json],
+        )?;
+        tx.commit()?;
+        Ok(drop_cnt)
+    }
+
+    fn get_appliance_meta(&self) -> Result<Option<ApplianceMetaRecord>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT json FROM appliance_meta WHERE singleton_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    fn upsert_appliance_meta(&self, meta: ApplianceMetaRecord) -> Result<(), StoreError> {
+        let json = serde_json::to_string(&meta)?;
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO appliance_meta (singleton_id, json) VALUES (1, ?1)",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    fn replace_all_state(&self, snapshot: ServerStateSnapshot) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "DELETE FROM appliance_meta;
+             DELETE FROM policies;
+             DELETE FROM clients;
+             DELETE FROM local_shares;
+             DELETE FROM beacon_relays;
+             DELETE FROM panic_states;
+             DELETE FROM audit_checkpoint;
+             DELETE FROM audit_events;",
+        )?;
+        if let Some(meta) = snapshot.appliance_meta {
+            let json = serde_json::to_string(&meta)?;
+            tx.execute(
+                "INSERT INTO appliance_meta (singleton_id, json) VALUES (1, ?1)",
+                params![json],
+            )?;
+        }
+        for p in snapshot.policies {
+            let json = serde_json::to_string(&p)?;
+            tx.execute(
+                "INSERT INTO policies (policy_id, json) VALUES (?1, ?2)",
+                params![p.policy_id.to_string(), json],
+            )?;
+        }
+        for c in snapshot.clients {
+            let json = serde_json::to_string(&c)?;
+            tx.execute(
+                "INSERT INTO clients (client_id, json) VALUES (?1, ?2)",
+                params![c.client_id.to_string(), json],
+            )?;
+        }
+        for s in snapshot.local_shares {
+            tx.execute(
+                "INSERT INTO local_shares (client_id, share_epoch, encrypted_share, storage_nonce) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    s.client_id.to_string(),
+                    s.share_epoch as i64,
+                    s.encrypted_share,
+                    s.storage_nonce.as_slice()
+                ],
+            )?;
+        }
+        for r in snapshot.beacon_relays {
+            let json = serde_json::to_string(&r)?;
+            tx.execute(
+                "INSERT INTO beacon_relays (beacon_id, json) VALUES (?1, ?2)",
+                params![r.beacon_id, json],
+            )?;
+        }
+        for p in snapshot.panic_states {
+            let json = serde_json::to_string(&p)?;
+            tx.execute(
+                "INSERT INTO panic_states (scope_key, json) VALUES (?1, ?2)",
+                params![p.scope_key, json],
+            )?;
+        }
+        if let Some(cp) = snapshot.audit_checkpoint {
+            let json = serde_json::to_string(&cp)?;
+            tx.execute(
+                "INSERT INTO audit_checkpoint (singleton_id, json) VALUES (1, ?1)",
+                params![json],
+            )?;
+        }
+        for ev in snapshot.audit_events {
+            let json = serde_json::to_string(&ev)?;
+            tx.execute(
+                "INSERT INTO audit_events (event_id, json) VALUES (?1, ?2)",
+                params![ev.event_id.to_string(), json],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -694,6 +1016,14 @@ impl SqliteBeaconStore {
             );
             CREATE TABLE IF NOT EXISTS panic_states (
                 scope_key TEXT PRIMARY KEY,
+                json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS appliance_meta (
+                singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS audit_checkpoint (
+                singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
                 json TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS audit_events (

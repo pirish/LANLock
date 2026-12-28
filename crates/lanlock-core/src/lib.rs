@@ -2,6 +2,7 @@
 //! adapters, deterministic attestation policy evaluator, encrypted storage, single-use enrollment
 //! tokens, monotonic rate limiting, redacted audit logging, and Linux/mock signal collectors.
 
+pub mod appliance;
 pub mod audit;
 pub mod collectors;
 pub mod config;

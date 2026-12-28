@@ -593,8 +593,9 @@ async fn test_confirmed_hostile_multifactor_post_action_and_forged_rejection() {
     let cid_bytes = *rig.client_id.as_bytes();
     let cn = [11u8; 32];
     let sn = [22u8; 32];
+    let server_sk = rig.server_state.server_sk();
     let valid_tok = sign_duress_token(
-        &rig.server_state.server_sk,
+        &server_sk,
         DuressActionCode::WipeAllKeyslots,
         cid_bytes,
         cn,

@@ -9,7 +9,7 @@ use axum::{
 };
 use chrono::Utc;
 use lanlock_core::{
-    audit::{AuditComponent, AuditEvent, AuditOutcome},
+    audit::{AuditCheckpoint, AuditComponent, AuditEvent, AuditOutcome},
     model::{
         AttestationPolicy, ClientIdentity, ClientStatus, DuressAction, DuressMode,
         ExpectedHardwareProfile, LocalSecretShare, PanicScope, PanicStateRecord, PolicyVerdict,
@@ -108,12 +108,19 @@ async fn enroll_handler(
             pid
         }
         None => {
+            // Use the appliance's configurable default policy template when available (`FR-026(b)`),
+            // cloning it into a dedicated per-client policy record so per-client edits stay isolated.
+            let template = state
+                .appliance_meta()
+                .and_then(|m| m.default_policy_id)
+                .and_then(|dpid| state.store.get_policy(&dpid).ok().flatten())
+                .unwrap_or_default();
             let default_policy = AttestationPolicy {
                 policy_id: Uuid::new_v4(),
                 name: format!("enrolled-{}", req.client_id),
-                beacon_threshold_m: 1,
+                beacon_threshold_m: template.beacon_threshold_m.max(1),
                 beacon_total_n: req.beacons.len().max(1) as u8,
-                ..AttestationPolicy::default()
+                ..template
             };
             let pid = default_policy.policy_id;
             state
@@ -136,13 +143,10 @@ async fn enroll_handler(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
 
-    let (enc_share, storage_nonce) = encrypt_share_at_rest(
-        &state.storage_key,
-        &req.client_id,
-        req.share_epoch,
-        &local_share,
-    )
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let storage_key = state.storage_key();
+    let (enc_share, storage_nonce) =
+        encrypt_share_at_rest(&storage_key, &req.client_id, req.share_epoch, &local_share)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let now = Utc::now().to_rfc3339();
     state
@@ -218,8 +222,9 @@ async fn rotate_handler(
     }
 
     let new_share = Secret32::new(decode_hex32(&req.new_local_share_hex)?);
+    let storage_key = state.storage_key();
     let (enc_share, storage_nonce) = encrypt_share_at_rest(
-        &state.storage_key,
+        &storage_key,
         &req.client_id,
         req.new_share_epoch,
         &new_share,
@@ -368,6 +373,8 @@ fn default_true() -> bool {
 pub struct AuditExportResponse {
     pub node_ed25519_pk_hex: String,
     pub event_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_checkpoint: Option<AuditCheckpoint>,
     pub events: Vec<AuditEvent>,
 }
 
@@ -707,9 +714,14 @@ async fn audit_export_handler(
         .store
         .list_audits()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let audit_checkpoint = state
+        .store
+        .get_audit_checkpoint()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(AuditExportResponse {
-        node_ed25519_pk_hex: hex::encode(state.server_sk.verifying_key().to_bytes()),
+        node_ed25519_pk_hex: hex::encode(state.server_sk().verifying_key().to_bytes()),
         event_count: events.len(),
+        audit_checkpoint,
         events,
     }))
 }

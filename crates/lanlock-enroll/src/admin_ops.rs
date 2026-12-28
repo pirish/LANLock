@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use lanlock_core::{
-    audit::{verify_audit_chain, AuditEvent, AuditVerifyReport},
+    audit::{verify_audit_chain_with_checkpoint, AuditCheckpoint, AuditEvent, AuditVerifyReport},
     config::ClientConfigBundle,
     model::{DuressMode, PanicScope, PostDuressAction},
 };
@@ -46,6 +46,8 @@ pub struct ReauthorizeResp {
 pub struct AuditExportBundle {
     pub node_ed25519_pk_hex: String,
     pub event_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_checkpoint: Option<AuditCheckpoint>,
     pub events: Vec<AuditEvent>,
 }
 
@@ -260,6 +262,6 @@ pub fn verify_audit_export_file(
         .map_err(|_| AdminOpError::InvalidInput("node_pk_hex must be 32 bytes".to_string()))?;
     let pk = verifying_key_from_bytes(&pk_arr)
         .map_err(|e| AdminOpError::InvalidInput(format!("invalid Ed25519 verifying key: {e}")))?;
-    verify_audit_chain(&bundle.events, &pk)
+    verify_audit_chain_with_checkpoint(&bundle.events, bundle.audit_checkpoint.as_ref(), &pk)
         .map_err(|e| AdminOpError::AuditVerification(e.to_string()))
 }
