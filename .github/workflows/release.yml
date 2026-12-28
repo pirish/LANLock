@@ -75,7 +75,7 @@ jobs:
             cc_env: ""
             linker_env: ""
             build_anaconda_img: true
-            bins: "lanlock lanlock-client lanlock-server lanlock-beacon"
+            bins: "lanlock lanlock-client lanlock-server lanlock-beacon lanlock-watchdog"
           - label: linux-aarch64
             target: aarch64-unknown-linux-gnu
             arch: aarch64
@@ -83,7 +83,7 @@ jobs:
             cc_env: "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc"
             linker_env: "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc"
             build_anaconda_img: true
-            bins: "lanlock lanlock-client lanlock-server lanlock-beacon"
+            bins: "lanlock lanlock-client lanlock-server lanlock-beacon lanlock-watchdog"
           - label: linux-armv6-pizero
             target: arm-unknown-linux-gnueabihf
             arch: armv6
@@ -91,7 +91,7 @@ jobs:
             cc_env: "CC_arm_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc"
             linker_env: "CARGO_TARGET_ARM_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc"
             build_anaconda_img: false
-            bins: "lanlock-server"
+            bins: "lanlock-server lanlock-watchdog"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -117,7 +117,7 @@ jobs:
           if [ -n "${{ matrix.cc_env }}" ]; then export "${{ matrix.cc_env }}"; fi
           if [ -n "${{ matrix.linker_env }}" ]; then export "${{ matrix.linker_env }}"; fi
           if [ "${{ matrix.arch }}" = "armv6" ]; then
-            cargo build --release --target "${{ matrix.target }}" -p lanlock-server
+            cargo build --release --target "${{ matrix.target }}" -p lanlock-server -p lanlock-watchdog
           else
             cargo build --release --target "${{ matrix.target }}" --workspace
           fi
@@ -135,6 +135,7 @@ jobs:
           done
 
           cp -a deploy/pi-zero "${STAGE}/pi-zero"
+          cp -a deploy/watchdog "${STAGE}/watchdog"
           cp -a docs "${STAGE}/docs"
           if [ "${{ matrix.arch }}" != "armv6" ]; then
             cp -a dracut "${STAGE}/dracut"

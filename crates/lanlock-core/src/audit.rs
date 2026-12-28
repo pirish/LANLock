@@ -26,6 +26,7 @@ pub fn genesis_hash_hex() -> String {
 pub enum AuditComponent {
     LanLockServer,
     OffsiteBeacon,
+    Watchdog,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +54,12 @@ pub enum AuditOutcome {
     BackupRestored,
     EnrollmentTokenIssued,
     EnrollmentTokenRevoked,
+    WatchdogCheckInOk,
+    WatchdogCheckInRejected,
+    WatchdogWarningSent,
+    WatchdogTripped,
+    WatchdogMaintenanceChanged,
+    WatchdogReset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

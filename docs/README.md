@@ -4,6 +4,7 @@ Operational guides, architecture references, and runbooks for **LAN Lock** — u
 
 ## Guides
 
+- **[Lock-Server Verification Watchdog & Automated Dead-Man Switch](./watchdog-dead-man-switch.md)**: Off-site VPS deployment, Ed25519 challenge-response pairing, heartbeat/timeout sizing, Cloudflare/webhook/RFC 2136 TSIG DNS & off-site beacon lockdown actuators, HTTPS pre-trip alert webhooks, time-bounded maintenance snooze, and latched-trip recovery runbook.
 - **[RHEL Anaconda Installer Plugin (Day-Zero Enrollment)](./anaconda-installer-plugin.md)**: Bootable `updates.img` and RPM packaging, interactive GUI/TUI day-zero walkthrough, `LLDESC1:` Enrollment Descriptors, complete Kickstart `%addon org_lanlock_enrollment` reference, bounded multi-use tokens, `LANLOCKBG2` asymmetric HTTPS escrow & offline recovery, token scrubbing verification, and install-failure recovery.
 - **[LAN Lock Server Appliance (Pi Zero), Management Web UI & Encrypted Backup Guide](./server-appliance-and-webui.md)**: Pi Zero installation, hardened systemd setup, `init` vs. `--allow-web-init`, HTTPS Web UI & optional TOTP 2FA, local `reset-admin` recovery, SD-card checkpointed audit retention, and `< 5 minute` encrypted `.llbak` hardware migration.
 - **[Tiered Foreign-Network Policy, Active Lockdown & Duress Handling](./tiered-policy-and-duress.md)**: Complete guide to the four-tier verdict engine (`ALLOW`, `SOFT_FAIL`, `LOCKOUT`, `DURESS`), Confirmed Hostile Rules, opt-in destructive duress safeguards, `< 2 minute` panic arm/clear/re-authorize runbook, M-of-N beacon quorum behavior, post-duress host actions, and offline tamper-evident audit chain verification.
@@ -15,6 +16,7 @@ Operational guides, architecture references, and runbooks for **LAN Lock** — u
 - [Feature 003 — Tiered Foreign-Network Policy, Active Lockdown & Duress Handling](../specs/003-tiered-policy-duress-lockdown/spec.md)
 - [Feature 004 — LAN Lock Server Appliance (Pi Zero), Management Web UI & Encrypted Backup/Export](../specs/004-server-appliance-webui-backup/spec.md)
 - [Feature 005 — RHEL Anaconda Installer Plugin for Day-Zero Enrollment](../specs/005-rhel-anaconda-installer-plugin/spec.md)
+- [Feature 006 — Lock-Server Verification Watchdog & Automated Dead-Man Switch](../specs/006-watchdog-dead-man-switch/spec.md)
 
 ## Development & Pre-Commit Checks
 

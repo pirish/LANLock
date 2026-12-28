@@ -164,6 +164,11 @@ pub fn build_router(state: Arc<BeaconRuntimeState>) -> Router {
         .route("/v1/admin/revoke", post(admin::revoke_handler))
         .route("/v1/admin/panic/arm", post(admin::panic_arm_handler))
         .route("/v1/admin/panic/clear", post(admin::panic_clear_handler))
+        .route("/v1/admin/deadman/set", post(admin::deadman_set_handler))
+        .route(
+            "/v1/admin/deadman/status",
+            get(admin::deadman_status_handler),
+        )
         .route(
             "/v1/admin/clients/reauthorize",
             post(admin::reauthorize_handler),

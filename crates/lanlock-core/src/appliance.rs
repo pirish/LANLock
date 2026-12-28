@@ -105,6 +105,66 @@ pub struct AdminAccountRecord {
     pub updated_at_utc: String,
 }
 
+/// Optional LAN Lock Server pairing configuration for the standalone Watchdog (`FR-036`, `FR-037`, `FR-044`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchdogPairingConfig {
+    pub enabled: bool,
+    pub watchdog_url: String,
+    pub watchdog_ed25519_pk_hex: String,
+    #[serde(default = "default_watchdog_heartbeat_secs")]
+    pub heartbeat_interval_secs: u64,
+    /// Optional short grace window (default `0s` = strict fail-closed) for recent verified `ARMED_OK`
+    /// responses when the Watchdog is temporarily unreachable. NEVER overrides `LOCKED_DOWN`.
+    #[serde(default)]
+    pub cached_grace_secs: u64,
+    #[serde(default = "default_watchdog_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_bundle_pem_path: Option<String>,
+}
+
+fn default_watchdog_heartbeat_secs() -> u64 {
+    300
+}
+
+fn default_watchdog_request_timeout_ms() -> u64 {
+    2_000
+}
+
+impl Default for WatchdogPairingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            watchdog_url: String::new(),
+            watchdog_ed25519_pk_hex: String::new(),
+            heartbeat_interval_secs: default_watchdog_heartbeat_secs(),
+            cached_grace_secs: 0,
+            request_timeout_ms: default_watchdog_request_timeout_ms(),
+            ca_bundle_pem_path: None,
+        }
+    }
+}
+
+/// Read-only Watchdog telemetry surfaced in the LAN Lock Server Web UI (`FR-044`).
+/// Strictly observational: NEVER holds Watchdog admin credentials or exposes reset/snooze actions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchdogStatusSnapshot {
+    pub paired: bool,
+    pub watchdog_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verified_utc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
 /// Durable metadata describing an initialized LAN Lock server appliance (`FR-024`, `FR-025`, `FR-031`).
 /// Secret seeds (`server_ed25519_seed`, `storage_key`) and TLS private key live in `0600` files or
 /// encrypted `.llbak` backups, never in plaintext logs.
@@ -120,6 +180,8 @@ pub struct ApplianceMetaRecord {
     pub audit_max_entries: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_policy_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchdog: Option<WatchdogPairingConfig>,
     pub created_at_utc: String,
     pub updated_at_utc: String,
 }

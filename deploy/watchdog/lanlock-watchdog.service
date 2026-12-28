@@ -1,0 +1,36 @@
+[Unit]
+Description=LAN Lock Standalone Verification Watchdog & Automated Dead-Man Switch
+Documentation=https://github.com/lan-lock/lan_lock/blob/main/docs/watchdog-dead-man-switch.md
+After=network-online.target time-sync.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lanlock-watchdog
+Group=lanlock-watchdog
+StateDirectory=lanlock-watchdog
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/lanlock-watchdog run \
+  --data-dir /var/lib/lanlock-watchdog \
+  --bind 0.0.0.0:8553 \
+  --tls-cert /var/lib/lanlock-watchdog/tls.crt \
+  --tls-key /var/lib/lanlock-watchdog/tls.key \
+  --enable-remote-admin
+Restart=always
+RestartSec=3
+
+# Hardened systemd sandboxing for off-site VPS hosting
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/lanlock-watchdog
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

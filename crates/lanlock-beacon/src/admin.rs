@@ -582,3 +582,177 @@ pub async fn audit_export_handler(
         events,
     }))
 }
+
+#[derive(Deserialize)]
+pub struct BeaconDeadmanSetRequest {
+    #[serde(default = "default_deadman_scope")]
+    pub scope: PanicScope,
+    /// `"lockdown"` or `"armed_ok"`
+    pub state: String,
+    /// Strictly opt-in (`FR-042`, Principle 3): false by default so silence trips are non-destructive.
+    #[serde(default)]
+    pub escalate_to_duress: bool,
+    #[serde(default = "default_deadman_reason")]
+    pub reason: String,
+    #[serde(default = "default_triggered_by")]
+    pub triggered_by: String,
+}
+
+fn default_deadman_scope() -> PanicScope {
+    PanicScope::Global
+}
+
+fn default_deadman_reason() -> String {
+    "watchdog_deadman_update".to_string()
+}
+
+#[derive(Serialize)]
+pub struct BeaconDeadmanSetResponse {
+    pub status: &'static str,
+    pub state: String,
+    pub scope_key: String,
+    pub affected_clients: usize,
+}
+
+#[derive(Serialize)]
+pub struct BeaconDeadmanStatusResponse {
+    pub beacon_id: String,
+    pub total_clients: usize,
+    pub armed_ok_count: usize,
+    pub lockdown_count: usize,
+    pub panic_duress_count: usize,
+}
+
+fn verify_deadman_bearer(
+    state: &BeaconRuntimeState,
+    headers: &HeaderMap,
+) -> Result<(), StatusCode> {
+    let bearer = extract_bearer(headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    // Non-consuming peek (`U1`) so Watchdog retry loops, read-back probes, and admin resets
+    // never exhaust a reusable `DeadmanAdmin` or `PanicAdmin` bearer token.
+    let ok = state
+        .token_store
+        .peek(bearer, TokenScope::DeadmanAdmin)
+        .is_some()
+        || state
+            .token_store
+            .peek(bearer, TokenScope::PanicAdmin)
+            .is_some();
+    if ok {
+        Ok(())
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+/// Authenticated Watchdog dead-man state endpoint (`FR-039`, `FR-042`).
+pub async fn deadman_set_handler(
+    State(state): State<Arc<BeaconRuntimeState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<BeaconDeadmanSetResponse>, StatusCode> {
+    verify_deadman_bearer(&state, &headers)?;
+    let req: BeaconDeadmanSetRequest =
+        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    let desired_lockdown = match req.state.trim().to_ascii_lowercase().as_str() {
+        "lockdown" | "locked_down" => true,
+        "armed_ok" | "active" => false,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+
+    let scope_key = req.scope.scope_key();
+    let clients = state
+        .store
+        .list_clients()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let mut affected = 0usize;
+    for mut rec in clients {
+        if !req
+            .scope
+            .matches_client(&rec.client_id, rec.client_group.as_deref())
+        {
+            continue;
+        }
+        if rec.client_status == BeaconClientStatus::Revoked {
+            continue;
+        }
+        affected += 1;
+        rec.deadman_state = if desired_lockdown {
+            // Principle 3 / FR-042: strictly non-destructive Lockdown unless BOTH Watchdog and client opted in!
+            if req.escalate_to_duress && rec.duress_opt_in {
+                DeadManState::PanicDuress
+            } else {
+                DeadManState::Lockdown
+            }
+        } else {
+            DeadManState::ArmedOk
+        };
+        state
+            .store
+            .upsert_client(rec)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
+    let mut ev = AuditEvent::new(
+        AuditComponent::OffsiteBeacon,
+        None,
+        if desired_lockdown {
+            AuditOutcome::DenyDeadmanLockdown
+        } else {
+            AuditOutcome::WatchdogReset
+        },
+        if desired_lockdown {
+            ReasonCode::DeadmanLockdown.as_u16()
+        } else {
+            ReasonCode::Ok.as_u16()
+        },
+        state.monotonic_ms(),
+    );
+    ev.trigger_source = Some(format!(
+        "watchdog_deadman:{}:{}:{}",
+        req.triggered_by, scope_key, req.reason
+    ));
+    state.record_audit(ev);
+
+    Ok(Json(BeaconDeadmanSetResponse {
+        status: "deadman_updated",
+        state: if desired_lockdown {
+            "lockdown".to_string()
+        } else {
+            "armed_ok".to_string()
+        },
+        scope_key,
+        affected_clients: affected,
+    }))
+}
+
+/// Authenticated read-back verification endpoint for Watchdog dead-man state (`FR-040`).
+pub async fn deadman_status_handler(
+    State(state): State<Arc<BeaconRuntimeState>>,
+    headers: HeaderMap,
+) -> Result<Json<BeaconDeadmanStatusResponse>, StatusCode> {
+    verify_deadman_bearer(&state, &headers)?;
+    let clients = state
+        .store
+        .list_clients()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut armed_ok_count = 0usize;
+    let mut lockdown_count = 0usize;
+    let mut panic_duress_count = 0usize;
+    for rec in &clients {
+        match rec.deadman_state {
+            DeadManState::ArmedOk => armed_ok_count += 1,
+            DeadManState::Lockdown => lockdown_count += 1,
+            DeadManState::PanicDuress => panic_duress_count += 1,
+        }
+    }
+    Ok(Json(BeaconDeadmanStatusResponse {
+        beacon_id: state.beacon_id.clone(),
+        total_clients: clients.len(),
+        armed_ok_count,
+        lockdown_count,
+        panic_duress_count,
+    }))
+}

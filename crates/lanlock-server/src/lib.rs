@@ -5,6 +5,7 @@ pub mod backup;
 pub mod health;
 pub mod relay;
 pub mod session;
+pub mod watchdog_client;
 pub mod webui;
 
 use std::{
@@ -33,6 +34,7 @@ use zeroize::Zeroizing;
 use crate::{
     appliance::AppliancePaths,
     auth::{LoginThrottleState, WebSessionStore},
+    watchdog_client::WatchdogClientTracker,
 };
 
 pub struct PendingServerChallenge {
@@ -68,6 +70,8 @@ pub struct ServerRuntimeState {
     pub data_paths: Option<AppliancePaths>,
     /// Single-use console setup token active ONLY when started uninitialized with `--allow-web-init`.
     pub pending_web_init_token: Mutex<Option<Zeroizing<String>>>,
+    /// Optional Watchdog pairing, heartbeat client, and read-only Web UI telemetry (`FR-036`, `FR-044`).
+    pub watchdog: Arc<WatchdogClientTracker>,
 }
 
 impl ServerRuntimeState {
@@ -111,6 +115,7 @@ impl ServerRuntimeState {
             login_throttle: Arc::new(LoginThrottleState::new()),
             data_paths: None,
             pending_web_init_token: Mutex::new(None),
+            watchdog: Arc::new(WatchdogClientTracker::new()),
         }
     }
 

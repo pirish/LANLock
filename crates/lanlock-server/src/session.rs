@@ -29,7 +29,11 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{relay::handle_relay_request, PendingServerChallenge, ServerRuntimeState};
+use crate::{
+    relay::handle_relay_request,
+    watchdog_client::{check_watchdog_verification, WatchdogUnlockCheck},
+    PendingServerChallenge, ServerRuntimeState,
+};
 
 async fn read_frame(stream: &mut TcpStream) -> Result<(Frame, Vec<u8>), ProtoError> {
     let mut hdr_bytes = [0u8; HEADER_LEN];
@@ -307,7 +311,8 @@ pub async fn handle_tcp_session(mut stream: TcpStream, state: Arc<ServerRuntimeS
                     &server_nonce,
                     negotiated_caps,
                     submit,
-                );
+                )
+                .await;
                 let _ = send_decision(&mut stream, &mut cipher, decision).await;
                 return;
             }
@@ -328,7 +333,7 @@ async fn send_decision(
     stream.write_all(&enc).await.map_err(|_| ())
 }
 
-fn process_attestation_submit(
+async fn process_attestation_submit(
     state: &ServerRuntimeState,
     hello: &ClientHello,
     expected_server_nonce: &[u8; 32],
@@ -433,6 +438,37 @@ fn process_attestation_submit(
         );
         state.record_audit(ev);
         return deny_decision(ReasonCode::EpochMismatch, vec![], None);
+    }
+
+    // On-demand standalone Watchdog verification (`FR-036`, `FR-037`, `SC-018`)
+    match check_watchdog_verification(state, "unlock_verify", Some(client_uuid)).await {
+        WatchdogUnlockCheck::Allow => {}
+        WatchdogUnlockCheck::LockedDown => {
+            let mut ev = AuditEvent::new(
+                AuditComponent::LanLockServer,
+                Some(client_uuid),
+                AuditOutcome::DenyDeadmanLockdown,
+                ReasonCode::DeadmanLockdown.as_u16(),
+                now_ms,
+            );
+            ev.verdict = Some(PolicyVerdict::Lockout);
+            ev.trigger_source = Some("watchdog_locked_down".to_string());
+            state.record_audit(ev);
+            return deny_decision(ReasonCode::DeadmanLockdown, vec![], None);
+        }
+        WatchdogUnlockCheck::UnreachableFailClosed => {
+            let mut ev = AuditEvent::new(
+                AuditComponent::LanLockServer,
+                Some(client_uuid),
+                AuditOutcome::DenyTransientMissing,
+                ReasonCode::PolicyMissingSignal.as_u16(),
+                now_ms,
+            );
+            ev.verdict = Some(PolicyVerdict::SoftFail);
+            ev.trigger_source = Some("watchdog_unreachable_fail_closed".to_string());
+            state.record_audit(ev);
+            return deny_decision(ReasonCode::PolicyMissingSignal, vec![], None);
+        }
     }
 
     // Build pinned beacon verifying keys from store + extra configured beacon keys

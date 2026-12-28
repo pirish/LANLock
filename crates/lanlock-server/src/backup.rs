@@ -462,6 +462,7 @@ pub fn restore_encrypted_backup_to_dir(
         session_security: payload.session_security,
         audit_max_entries: payload.audit_max_entries,
         default_policy_id: payload.default_policy_id,
+        watchdog: None,
         created_at_utc: payload.created_at_utc,
         updated_at_utc: Utc::now().to_rfc3339(),
     };

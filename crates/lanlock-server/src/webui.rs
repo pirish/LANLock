@@ -13,7 +13,7 @@ use lanlock_core::{
     appliance::{
         format_fingerprint_short, format_server_fingerprint_sha256, AdminAccountRecord,
         ApplianceMetaRecord, EnrollmentDescriptor, SessionSecurityConfig, SessionSecurityPreset,
-        MIN_AUDIT_MAX_ENTRIES,
+        WatchdogPairingConfig, MIN_AUDIT_MAX_ENTRIES,
     },
     audit::{AuditComponent, AuditEvent, AuditOutcome},
     model::{
@@ -312,6 +312,7 @@ async fn setup_post(
         session_security: SessionSecurityConfig::from_preset(preset),
         audit_max_entries: lanlock_core::appliance::DEFAULT_AUDIT_MAX_ENTRIES,
         default_policy_id: Some(dpid),
+        watchdog: None,
         created_at_utc: now.clone(),
         updated_at_utc: now,
     };
@@ -557,6 +558,29 @@ async fn dashboard_get(
         ));
     }
 
+    let wd_snap = state.watchdog.snapshot(&state);
+    let wd_card = if wd_snap.paired {
+        let wd_state = wd_snap.state.as_deref().unwrap_or("PENDING");
+        let badge_cls = match wd_state {
+            "ARMED" => "ok",
+            "WARNING" | "MAINTENANCE" => "warn",
+            _ => "bad",
+        };
+        let rem_str = wd_snap
+            .remaining_secs
+            .map(|r| format!("{r}s remaining"))
+            .unwrap_or_else(|| "awaiting check-in".to_string());
+        let last_str = wd_snap.last_verified_utc.as_deref().unwrap_or("never");
+        format!(
+            r#"<div class="card"><div class="muted">Verification Watchdog (Read-Only)</div><div class="stat"><span class="badge {badge_cls}">{wd_state}</span></div><div class="muted">{rem} · Last verified: {last}</div></div>"#,
+            wd_state = html_escape(wd_state),
+            rem = html_escape(&rem_str),
+            last = html_escape(last_str),
+        )
+    } else {
+        r#"<div class="card"><div class="muted">Verification Watchdog</div><div class="stat">Unpaired</div><div class="muted"><a href="/settings" style="color:var(--accent)">Configure pairing</a></div></div>"#.to_string()
+    };
+
     let body = format!(
         r#"{panic_banner}
 <div class="grid">
@@ -564,6 +588,7 @@ async fn dashboard_get(
   <div class="card"><div class="muted">Enrolled Clients</div><div class="stat">{tot}</div><div class="muted">Active: {act} · Locked: {lck} · Revoked: {rev}</div></div>
   <div class="card"><div class="muted">Off-Site Beacons</div><div class="stat">{bcn}</div><div class="muted"><a href="/beacons" style="color:var(--accent)">Check live health</a></div></div>
   <div class="card"><div class="muted">Retained Audit Events</div><div class="stat">{aud}</div><div class="muted">Cap: {cap}</div></div>
+  {wd_card}
 </div>
 <div class="card">
   <h2>Recent Audit &amp; Attestation Activity</h2>
@@ -1935,6 +1960,7 @@ async fn backup_restore_post(
         session_security: payload.session_security,
         audit_max_entries: payload.audit_max_entries,
         default_policy_id: payload.default_policy_id,
+        watchdog: None,
         created_at_utc: payload.created_at_utc,
         updated_at_utc: Utc::now().to_rfc3339(),
     };
@@ -2024,6 +2050,15 @@ async fn settings_get(
         )
     };
 
+    let wd_cfg = meta.watchdog.clone().unwrap_or_default();
+    let wd_snap = state.watchdog.snapshot(&state);
+    let wd_state_txt = wd_snap.state.as_deref().unwrap_or("UNPAIRED");
+    let wd_last_txt = wd_snap.last_verified_utc.as_deref().unwrap_or("-");
+    let wd_rem_txt = wd_snap
+        .remaining_secs
+        .map(|s| format!("{s}s"))
+        .unwrap_or_else(|| "-".to_string());
+
     let body = format!(
         r#"<div class="card">
   <h1>Session Security &amp; Audit Retention Settings</h1>
@@ -2038,6 +2073,20 @@ async fn settings_get(
     <label>Max Retained Audit Entries (SD Card Wear Cap)</label><br>
     <input type="number" name="audit_max_entries" value="{cap}" min="100"><br>
     <button type="submit">Save Security Settings</button>
+  </form>
+</div>
+<div class="card">
+  <h2>Verification Watchdog Pairing &amp; Read-Only Status</h2>
+  <p class="muted">State: <code>{wd_state}</code> · Last Verified: <code>{wd_last}</code> · Countdown Margin: <code>{wd_rem}</code></p>
+  <p class="muted">Security note: Maintenance snooze and latched trip resets MUST be executed directly against the off-site Watchdog using its independent administrator credential (never exposed here).</p>
+  <form method="post" action="/settings/watchdog">
+    <input type="hidden" name="csrf_token" value="{csrf}">
+    <label><input type="checkbox" name="enabled" value="true" {wd_chk}> Enable Watchdog Verification</label><br>
+    <label>Watchdog Endpoint URL</label><br><input type="text" name="watchdog_url" value="{wd_url}" placeholder="https://watchdog.example.net:8553"><br>
+    <label>Pinned Watchdog Ed25519 Public Key (64-hex)</label><br><input type="text" name="watchdog_ed25519_pk_hex" value="{wd_pk}"><br>
+    <label>Periodic Heartbeat Interval (seconds)</label><br><input type="number" name="heartbeat_interval_secs" value="{wd_hb}" min="1" max="86400"><br>
+    <label>Optional Unreachable Cached-Grace Window (seconds, 0 = strict fail-closed default)</label><br><input type="number" name="cached_grace_secs" value="{wd_grace}" min="0" max="3600"><br>
+    <button type="submit">Save Watchdog Pairing</button>
   </form>
 </div>
 <div class="card">
@@ -2060,8 +2109,77 @@ async fn settings_get(
             ""
         },
         cap = meta.audit_max_entries,
+        wd_state = html_escape(wd_state_txt),
+        wd_last = html_escape(wd_last_txt),
+        wd_rem = html_escape(&wd_rem_txt),
+        wd_chk = if wd_cfg.enabled { "checked" } else { "" },
+        wd_url = html_escape(&wd_cfg.watchdog_url),
+        wd_pk = html_escape(&wd_cfg.watchdog_ed25519_pk_hex),
+        wd_hb = wd_cfg.heartbeat_interval_secs,
+        wd_grace = wd_cfg.cached_grace_secs,
     );
     render_page("Settings", Some(&sess), &body).into_response()
+}
+
+#[derive(Deserialize)]
+struct WatchdogSettingsForm {
+    csrf_token: String,
+    #[serde(default)]
+    enabled: Option<String>,
+    #[serde(default)]
+    watchdog_url: String,
+    #[serde(default)]
+    watchdog_ed25519_pk_hex: String,
+    #[serde(default = "default_wd_hb")]
+    heartbeat_interval_secs: u64,
+    #[serde(default)]
+    cached_grace_secs: u64,
+}
+
+fn default_wd_hb() -> u64 {
+    300
+}
+
+async fn settings_watchdog_post(
+    State(state): State<Arc<ServerRuntimeState>>,
+    headers: HeaderMap,
+    Form(form): Form<WatchdogSettingsForm>,
+) -> Response {
+    let sess = match require_auth(&state, &headers, "POST /settings/watchdog") {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if let Err(r) = check_csrf(&sess, &form.csrf_token) {
+        return r;
+    }
+    let Some(mut meta) = state.appliance_meta() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let enabled = form.enabled.as_deref() == Some("true");
+    if enabled {
+        let valid_pk = hex::decode(form.watchdog_ed25519_pk_hex.trim())
+            .map(|b| b.len() == 32)
+            .unwrap_or(false);
+        if form.watchdog_url.trim().is_empty() || !valid_pk {
+            return (
+                StatusCode::BAD_REQUEST,
+                "enabled watchdog requires valid URL and 64-hex Ed25519 public key",
+            )
+                .into_response();
+        }
+    }
+    meta.watchdog = Some(WatchdogPairingConfig {
+        enabled,
+        watchdog_url: form.watchdog_url.trim().to_string(),
+        watchdog_ed25519_pk_hex: form.watchdog_ed25519_pk_hex.trim().to_ascii_lowercase(),
+        heartbeat_interval_secs: form.heartbeat_interval_secs.clamp(1, 86_400),
+        cached_grace_secs: form.cached_grace_secs.min(3_600),
+        request_timeout_ms: 2_000,
+        ca_bundle_pem_path: None,
+    });
+    meta.updated_at_utc = Utc::now().to_rfc3339();
+    let _ = state.store.upsert_appliance_meta(meta);
+    Redirect::to("/settings").into_response()
 }
 
 #[derive(Deserialize)]
@@ -2194,6 +2312,7 @@ pub fn build_webui_router(state: Arc<ServerRuntimeState>) -> Router {
         .route("/backup/restore", post(backup_restore_post))
         .route("/settings", get(settings_get))
         .route("/settings/security", post(settings_security_post))
+        .route("/settings/watchdog", post(settings_watchdog_post))
         .route("/settings/totp", post(settings_totp_post))
         .with_state(state)
 }

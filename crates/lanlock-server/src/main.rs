@@ -9,7 +9,7 @@ use std::{
 use clap::{Parser, Subcommand, ValueEnum};
 use lanlock_core::{
     appliance::{
-        EnrollmentDescriptor, SessionSecurityConfig, SessionSecurityPreset,
+        EnrollmentDescriptor, SessionSecurityConfig, SessionSecurityPreset, WatchdogPairingConfig,
         DEFAULT_AUDIT_MAX_ENTRIES,
     },
     audit::JsonlFileAuditSink,
@@ -26,7 +26,9 @@ use lanlock_server::{
         export_encrypted_backup_from_dir, restore_encrypted_backup_to_dir,
         verify_encrypted_backup_bytes, RestoreOptions,
     },
-    spawn_server, spawn_server_webui_https, ServerRuntimeState,
+    spawn_server, spawn_server_webui_https,
+    watchdog_client::spawn_watchdog_heartbeat_loop,
+    ServerRuntimeState,
 };
 use rand_core::{OsRng, RngCore};
 use tracing_subscriber::EnvFilter;
@@ -104,6 +106,18 @@ enum ServerCommand {
         /// Explicitly allow one-time-console-token HTTPS `/setup` wizard if `--data-dir` is uninitialized.
         #[arg(long, default_value_t = false)]
         allow_web_init: bool,
+        /// Optional runtime Watchdog URL override (`FR-036`, `I1`).
+        #[arg(long)]
+        watchdog_url: Option<String>,
+        /// Optional runtime pinned Watchdog Ed25519 public key (64-hex).
+        #[arg(long)]
+        watchdog_pk_hex: Option<String>,
+        /// Optional Watchdog heartbeat interval override (seconds).
+        #[arg(long, default_value_t = 300)]
+        watchdog_heartbeat_secs: u64,
+        /// Optional Watchdog unreachable cached-grace override (seconds; 0 = strict fail-closed).
+        #[arg(long, default_value_t = 0)]
+        watchdog_cached_grace_secs: u64,
     },
     /// Local physical-console / root-shell recovery: reset admin password, optionally disable TOTP 2FA.
     ResetAdmin {
@@ -276,6 +290,10 @@ async fn main() -> ExitCode {
             webui_bind,
             admin_bind,
             allow_web_init,
+            watchdog_url,
+            watchdog_pk_hex,
+            watchdog_heartbeat_secs,
+            watchdog_cached_grace_secs,
         } => {
             let paths = AppliancePaths::from_dir(&data_dir);
             let (state, tls_cert_pem, tls_key_pem) = if paths.is_initialized() {
@@ -368,6 +386,21 @@ async fn main() -> ExitCode {
                 );
                 return ExitCode::FAILURE;
             };
+
+            if let (Some(wd_url), Some(wd_pk)) = (watchdog_url, watchdog_pk_hex) {
+                state
+                    .watchdog
+                    .set_override_config(Some(WatchdogPairingConfig {
+                        enabled: true,
+                        watchdog_url: wd_url,
+                        watchdog_ed25519_pk_hex: wd_pk,
+                        heartbeat_interval_secs: watchdog_heartbeat_secs.max(1),
+                        cached_grace_secs: watchdog_cached_grace_secs,
+                        request_timeout_ms: 2_000,
+                        ca_bundle_pem_path: None,
+                    }));
+            }
+            let _watchdog_hb_handle = spawn_watchdog_heartbeat_loop(Arc::clone(&state));
 
             let (addr, unlock_handle) = match spawn_server(bind, Arc::clone(&state)).await {
                 Ok(r) => r,

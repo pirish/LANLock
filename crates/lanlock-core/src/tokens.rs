@@ -26,6 +26,8 @@ pub enum TokenScope {
     PolicyAdmin,
     /// Authenticated audit log export (`FR-022`).
     AuditRead,
+    /// Authenticated Watchdog dead-man lockdown / reset control on off-site beacons (`FR-039`, `FR-040`).
+    DeadmanAdmin,
 }
 
 impl TokenScope {
@@ -37,6 +39,7 @@ impl TokenScope {
             TokenScope::PanicAdmin => "panic_admin".to_string(),
             TokenScope::PolicyAdmin => "policy_admin".to_string(),
             TokenScope::AuditRead => "audit_read".to_string(),
+            TokenScope::DeadmanAdmin => "deadman_admin".to_string(),
         }
     }
 }

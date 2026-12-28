@@ -214,6 +214,7 @@ pub fn init_appliance(
             audit_cap
         },
         default_policy_id: Some(default_policy_id),
+        watchdog: None,
         created_at_utc: now.clone(),
         updated_at_utc: now,
     };
