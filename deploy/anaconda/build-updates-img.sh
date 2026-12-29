@@ -99,6 +99,7 @@ PY
 fi
 
 mkdir -p "$(dirname "${OUT_IMG}")"
+OUT_IMG="$(cd "$(dirname "${OUT_IMG}")" && pwd)/$(basename "${OUT_IMG}")"
 (
     cd "${STAGE}"
     find . -print0 | cpio --null --quiet -o -H newc | gzip -9 > "${OUT_IMG}"
