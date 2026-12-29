@@ -40,6 +40,7 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Keep distro initramfs keyscript tracked even if a user's global gitignore ignores `lib/`
+# Keep distro initramfs keyscript and RPM spec tracked even if a user's global gitignore ignores `lib/` or `*.spec`
 !initramfs-tools/lib/
 !initramfs-tools/lib/lanlock-keyscript
+!deploy/anaconda/*.spec
