@@ -1,0 +1,9 @@
+LAN Lock Standalone Verification Watchdog deployed!
+
+IMPORTANT: Host this chart off-site outside the physical seizure perimeter of your LAN Lock server.
+Persistent storage ({{ .Values.watchdog.dataDir }}) is strongly recommended so latched TRIPPED states
+survive pod restarts.
+
+Service: {{ include "lanlock-watchdog.fullname" . }}:{{ .Values.service.port }}
+First-time initialization:
+  kubectl exec -it {{ include "lanlock-watchdog.fullname" . }}-0 -- lanlock-watchdog init --data-dir {{ .Values.watchdog.dataDir }}

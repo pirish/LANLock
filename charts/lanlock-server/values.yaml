@@ -1,0 +1,84 @@
+image:
+  repository: ghcr.io/pirish/lanlock-server
+  pullPolicy: IfNotPresent
+  # Overrides the image tag whose default is the chart appVersion.
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+server:
+  dataDir: /var/lib/lanlock-server
+  unlockPort: 7443
+  webui:
+    enabled: true
+    port: 8443
+  allowWebInit: false
+  watchdog:
+    url: ""
+    pkHex: ""
+    heartbeatSecs: 300
+    cachedGraceSecs: 0
+  extraArgs: []
+  env: []
+
+service:
+  unlock:
+    type: ClusterIP
+    port: 7443
+    annotations: {}
+  webui:
+    type: ClusterIP
+    port: 8443
+    annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: lanlock.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+persistence:
+  enabled: true
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 1Gi
+
+podAnnotations: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  fsGroupChangePolicy: OnRootMismatch
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

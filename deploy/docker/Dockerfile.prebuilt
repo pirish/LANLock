@@ -1,0 +1,73 @@
+# Fast multi-arch release Dockerfile packaging pre-compiled binaries from CI (`linux/amd64`, `linux/arm64`).
+# Expects build context layout:
+#   binaries/amd64/{lanlock-server,lanlock-tui,lanlock-beacon,lanlock-watchdog}
+#   binaries/arm64/{lanlock-server,lanlock-tui,lanlock-beacon,lanlock-watchdog}
+
+FROM debian:bookworm-slim AS runtime-base
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 lanlock \
+    && useradd --uid 10001 --gid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin --no-create-home lanlock
+
+# -------------------- lanlock-server --------------------
+FROM runtime-base AS lanlock-server
+ARG TARGETARCH
+
+LABEL org.opencontainers.image.title="lanlock-server" \
+      org.opencontainers.image.description="LAN Lock local split-secret unlock server, Web UI & TUI" \
+      org.opencontainers.image.source="https://github.com/pirish/LANLock" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0"
+
+COPY binaries/${TARGETARCH}/lanlock-server /usr/local/bin/lanlock-server
+COPY binaries/${TARGETARCH}/lanlock-tui /usr/local/bin/lanlock-tui
+RUN chmod 0755 /usr/local/bin/lanlock-server /usr/local/bin/lanlock-tui \
+    && install -d -o 10001 -g 10001 -m 0700 /var/lib/lanlock-server
+
+USER 10001:10001
+VOLUME ["/var/lib/lanlock-server"]
+EXPOSE 7443 8443
+
+ENTRYPOINT ["/usr/local/bin/lanlock-server"]
+CMD ["run", "--data-dir", "/var/lib/lanlock-server", "--bind", "0.0.0.0:7443", "--webui-bind", "0.0.0.0:8443"]
+
+# -------------------- lanlock-beacon --------------------
+FROM runtime-base AS lanlock-beacon
+ARG TARGETARCH
+
+LABEL org.opencontainers.image.title="lanlock-beacon" \
+      org.opencontainers.image.description="LAN Lock off-site split-secret interactive beacon" \
+      org.opencontainers.image.source="https://github.com/pirish/LANLock" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0"
+
+COPY binaries/${TARGETARCH}/lanlock-beacon /usr/local/bin/lanlock-beacon
+RUN chmod 0755 /usr/local/bin/lanlock-beacon \
+    && install -d -o 10001 -g 10001 -m 0700 /var/lib/lanlock-beacon
+
+USER 10001:10001
+VOLUME ["/var/lib/lanlock-beacon"]
+EXPOSE 8443
+
+ENTRYPOINT ["/usr/local/bin/lanlock-beacon"]
+CMD ["--bind", "0.0.0.0:8443", "--db-path", "/var/lib/lanlock-beacon/lanlock-beacon.db", "--audit-path", "/var/lib/lanlock-beacon/audit.jsonl"]
+
+# -------------------- lanlock-watchdog --------------------
+FROM runtime-base AS lanlock-watchdog
+ARG TARGETARCH
+
+LABEL org.opencontainers.image.title="lanlock-watchdog" \
+      org.opencontainers.image.description="LAN Lock standalone verification watchdog & automated dead-man switch" \
+      org.opencontainers.image.source="https://github.com/pirish/LANLock" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0"
+
+COPY binaries/${TARGETARCH}/lanlock-watchdog /usr/local/bin/lanlock-watchdog
+RUN chmod 0755 /usr/local/bin/lanlock-watchdog \
+    && install -d -o 10001 -g 10001 -m 0700 /var/lib/lanlock-watchdog
+
+USER 10001:10001
+VOLUME ["/var/lib/lanlock-watchdog"]
+EXPOSE 8553
+
+ENTRYPOINT ["/usr/local/bin/lanlock-watchdog"]
+CMD ["run", "--data-dir", "/var/lib/lanlock-watchdog", "--bind", "0.0.0.0:8553"]

@@ -1,0 +1,15 @@
+LAN Lock Server deployed!
+
+1. Unlock endpoint (CORE_UNLOCK_V1):
+   Service: {{ include "lanlock-server.fullname" . }}-unlock:{{ .Values.service.unlock.port }}
+
+{{- if .Values.server.webui.enabled }}
+2. Management Web UI (HTTPS):
+   Service: {{ include "lanlock-server.fullname" . }}-webui:{{ .Values.service.webui.port }}
+{{- else }}
+2. Management Web UI is disabled. Manage locally with the bundled TUI:
+   kubectl exec -it {{ include "lanlock-server.fullname" . }}-0 -- lanlock-tui --data-dir {{ .Values.server.dataDir }}
+{{- end }}
+
+3. First-time initialization (if persistent volume is empty):
+   kubectl exec -it {{ include "lanlock-server.fullname" . }}-0 -- lanlock-server init --data-dir {{ .Values.server.dataDir }}

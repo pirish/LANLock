@@ -1,0 +1,10 @@
+LAN Lock Off-Site Beacon ({{ .Values.beacon.id }}) deployed!
+
+IMPORTANT: Per LAN Lock Principle 1, host this chart on an off-site cluster or VPS
+outside the physical premises of your LAN Lock server and encrypted hosts.
+
+Service: {{ include "lanlock-beacon.fullname" . }}:{{ .Values.service.port }}
+{{- if not .Values.beacon.existingSecret }}
+NOTE: Set `beacon.existingSecret` with `LANLOCK_BEACON_KEY_HEX` and `LANLOCK_BEACON_STORAGE_KEY_HEX`
+for persistent cryptographic identity across pod restarts.
+{{- end }}

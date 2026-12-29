@@ -1,0 +1,18 @@
+apiVersion: v2
+name: lanlock-beacon
+description: LAN Lock off-site interactive split-secret beacon (deploy outside physical LAN perimeter)
+type: application
+version: 0.1.0
+appVersion: "v0.1.0"
+home: https://github.com/pirish/LANLock
+sources:
+  - https://github.com/pirish/LANLock
+keywords:
+  - luks
+  - disk-encryption
+  - lanlock
+  - beacon
+  - security
+maintainers:
+  - name: Patrick Irish
+    url: https://github.com/pirish

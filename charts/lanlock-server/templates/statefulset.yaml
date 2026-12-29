@@ -1,0 +1,123 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "lanlock-server.fullname" . }}
+  labels:
+    {{- include "lanlock-server.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "lanlock-server.fullname" . }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "lanlock-server.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "lanlock-server.selectorLabels" . | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "lanlock-server.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: lanlock-server
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - run
+            - --data-dir
+            - {{ .Values.server.dataDir | quote }}
+            - --bind
+            - {{ printf "0.0.0.0:%d" (int .Values.server.unlockPort) | quote }}
+            {{- if .Values.server.webui.enabled }}
+            - --webui-bind
+            - {{ printf "0.0.0.0:%d" (int .Values.server.webui.port) | quote }}
+            {{- end }}
+            {{- if .Values.server.allowWebInit }}
+            - --allow-web-init
+            {{- end }}
+            {{- if .Values.server.watchdog.url }}
+            - --watchdog-url
+            - {{ .Values.server.watchdog.url | quote }}
+            - --watchdog-pk-hex
+            - {{ .Values.server.watchdog.pkHex | quote }}
+            - --watchdog-heartbeat-secs
+            - {{ .Values.server.watchdog.heartbeatSecs | quote }}
+            - --watchdog-cached-grace-secs
+            - {{ .Values.server.watchdog.cachedGraceSecs | quote }}
+            {{- end }}
+            {{- range .Values.server.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          {{- with .Values.server.env }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: unlock
+              containerPort: {{ .Values.server.unlockPort }}
+              protocol: TCP
+            {{- if .Values.server.webui.enabled }}
+            - name: webui
+              containerPort: {{ .Values.server.webui.port }}
+              protocol: TCP
+            {{- end }}
+          livenessProbe:
+            tcpSocket:
+              port: unlock
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          readinessProbe:
+            tcpSocket:
+              port: unlock
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.server.dataDir }}
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if not .Values.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- if .Values.persistence.storageClassName }}
+        storageClassName: {{ .Values.persistence.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}

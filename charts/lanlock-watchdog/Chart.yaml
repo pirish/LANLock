@@ -1,0 +1,18 @@
+apiVersion: v2
+name: lanlock-watchdog
+description: LAN Lock standalone off-site verification watchdog & automated dead-man switch
+type: application
+version: 0.1.0
+appVersion: "v0.1.0"
+home: https://github.com/pirish/LANLock
+sources:
+  - https://github.com/pirish/LANLock
+keywords:
+  - luks
+  - dead-man-switch
+  - watchdog
+  - lanlock
+  - security
+maintainers:
+  - name: Patrick Irish
+    url: https://github.com/pirish

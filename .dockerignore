@@ -1,0 +1,41 @@
+# Git & editor artifacts
+.git/
+.github/
+.agents/
+.specify/
+.vscode/
+.idea/
+*.swp
+*.tmp
+.DS_Store
+
+# Build artifacts & local databases/secrets
+target/
+dist/
+__pycache__/
+*.py[cod]
+*.o
+*.so
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+*.key
+*.pem
+*.crt
+*.llbak
+*.llbg
+*.llesp32
+*.log
+.env*
+
+# Non-Rust project docs & specs
+docs/
+specs/
+charts/
+anaconda/
+dracut/
+initramfs-tools/
+mkinitcpio/
+esp32/
+adapters/

@@ -15,6 +15,7 @@ repos:
       - id: end-of-file-fixer
       - id: check-toml
       - id: check-yaml
+        exclude: '^charts/.*/templates/.*\.ya?ml$'
       - id: check-json
       - id: check-xml
         files: '\.(xml|glade)$|^anaconda/dbus/.*\.conf$'

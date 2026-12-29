@@ -4,6 +4,7 @@ Operational guides, architecture references, and runbooks for **LAN Lock** — u
 
 ## Guides
 
+- **[Container Images & Kubernetes Helm Charts Guide](./containers-and-helm.md)**: Multi-arch GHCR Docker images (`lanlock-server`, `lanlock-beacon`, `lanlock-watchdog`) and hardened Kubernetes Helm charts (`charts/`) with off-site separation, PVC persistence, and OCI publishing.
 - **[ESP32 / MicroPython Companion Server Guide](./esp32-companion.md)**: Sub-watt MicroPython `CORE_UNLOCK_V1` server companion, encrypted `LANLOCK_ESP32_V1` bundle export/migration, USB/serial provisioning, and ESP32 Flash Encryption / Secure Boot v2 hardening.
 - **[Server Terminal User Interface (TUI) Guide](./server-tui.md)**: Headless keyboard-driven `lanlock-tui` (local-direct mode working with Web UI disabled, plus optional remote HTTPS mode with strict leaf TLS SHA-256 pinning).
 - **[Debian (`initramfs-tools`) & Arch (`mkinitcpio`) Client Guide](./debian-arch-clients.md)**: Native Debian/Ubuntu `cryptsetup-initramfs` keyscript + console fallback and Arch BusyBox `encrypt` & systemd `sd-encrypt` modules reusing the shared `lanlock-client` core.
