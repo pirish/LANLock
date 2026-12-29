@@ -13,6 +13,7 @@ use lanlock_core::{
         DEFAULT_AUDIT_MAX_ENTRIES,
     },
     audit::JsonlFileAuditSink,
+    metrics::MetricsListenerConfig,
     store::SqliteServerStore,
 };
 use lanlock_proto::crypto::{generate_ed25519_keypair, generate_secret32};
@@ -30,6 +31,8 @@ use lanlock_server::{
         export_esp32_bundle_bytes, import_esp32_bundle_into_store, verify_esp32_bundle_bytes,
         write_esp32_bundle_file, DEFAULT_ESP32_KDF_ITERATIONS,
     },
+    health::spawn_beacon_health_probe_loop,
+    metrics::{spawn_server_health_http, spawn_server_metrics_listener},
     spawn_server, spawn_server_webui_https,
     watchdog_client::spawn_watchdog_heartbeat_loop,
     ServerRuntimeState,
@@ -122,6 +125,31 @@ enum ServerCommand {
         /// Optional Watchdog unreachable cached-grace override (seconds; 0 = strict fail-closed).
         #[arg(long, default_value_t = 0)]
         watchdog_cached_grace_secs: u64,
+        /// Optional dedicated HTTP/HTTPS bind address for Prometheus `/metrics` (disabled by default; `FR-057`).
+        #[arg(long, env = "LANLOCK_METRICS_BIND")]
+        metrics_bind: Option<SocketAddr>,
+        /// Optional env var name holding a static Bearer token required on `/metrics`.
+        #[arg(long)]
+        metrics_auth_token_env: Option<String>,
+        /// Optional PEM certificate path for native rustls TLS on the dedicated metrics listener.
+        #[arg(long, env = "LANLOCK_METRICS_TLS_CERT")]
+        metrics_tls_cert: Option<PathBuf>,
+        /// Optional PEM private key path for native rustls TLS on the dedicated metrics listener.
+        #[arg(long, env = "LANLOCK_METRICS_TLS_KEY")]
+        metrics_tls_key: Option<PathBuf>,
+        /// Opt-in per-enrolled-client metric labels on `/metrics` (unknown callers bucketed as `unknown`; `FR-054`).
+        #[arg(
+            long,
+            env = "LANLOCK_METRICS_PER_CLIENT_LABELS",
+            default_value_t = false
+        )]
+        metrics_per_client_labels: bool,
+        /// Background off-site beacon probe interval in seconds for cached metrics (`0` disables probing; `FR-059`).
+        #[arg(long, env = "LANLOCK_METRICS_BEACON_PROBE_SECS", default_value_t = 60)]
+        metrics_beacon_probe_secs: u64,
+        /// Optional lightweight HTTP bind address serving only `/livez` and `/readyz` for headless deployments (`FR-053`).
+        #[arg(long, env = "LANLOCK_HEALTH_BIND")]
+        health_bind: Option<SocketAddr>,
     },
     /// Local physical-console / root-shell recovery: reset admin password, optionally disable TOTP 2FA.
     ResetAdmin {
@@ -327,6 +355,13 @@ async fn main() -> ExitCode {
             watchdog_pk_hex,
             watchdog_heartbeat_secs,
             watchdog_cached_grace_secs,
+            metrics_bind,
+            metrics_auth_token_env,
+            metrics_tls_cert,
+            metrics_tls_key,
+            metrics_per_client_labels,
+            metrics_beacon_probe_secs,
+            health_bind,
         } => {
             let paths = AppliancePaths::from_dir(&data_dir);
             let (state, tls_cert_pem, tls_key_pem) = if paths.is_initialized() {
@@ -486,6 +521,97 @@ async fn main() -> ExitCode {
                 None
             };
 
+            state
+                .metrics
+                .set_per_client_labels(metrics_per_client_labels);
+
+            let (metrics_handle, beacon_probe_handle) = if let Some(m_bind) = metrics_bind {
+                let mcfg = match MetricsListenerConfig::from_cli_args(
+                    m_bind,
+                    metrics_auth_token_env.as_deref(),
+                    metrics_tls_cert.as_deref(),
+                    metrics_tls_key.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("lanlock-server run: invalid metrics configuration: {e}");
+                        unlock_handle.abort();
+                        if let Some(wh) = webui_handle {
+                            wh.abort();
+                        }
+                        if let Some(ah) = admin_handle {
+                            ah.abort();
+                        }
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let is_tls = mcfg.is_tls();
+                match spawn_server_metrics_listener(mcfg, Arc::clone(&state)).await {
+                    Ok((m_addr, h)) => {
+                        tracing::info!(
+                            metrics_addr = %m_addr,
+                            tls = is_tls,
+                            per_client_labels = metrics_per_client_labels,
+                            "lanlock-server Prometheus metrics listener active"
+                        );
+                        let probe_h = if metrics_beacon_probe_secs > 0 {
+                            Some(spawn_beacon_health_probe_loop(
+                                Arc::clone(&state),
+                                std::time::Duration::from_secs(metrics_beacon_probe_secs),
+                            ))
+                        } else {
+                            None
+                        };
+                        (Some(h), probe_h)
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "lanlock-server run: failed binding metrics listener {m_bind}: {e}"
+                        );
+                        unlock_handle.abort();
+                        if let Some(wh) = webui_handle {
+                            wh.abort();
+                        }
+                        if let Some(ah) = admin_handle {
+                            ah.abort();
+                        }
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                (None, None)
+            };
+
+            let health_handle = if let Some(h_bind) = health_bind {
+                match spawn_server_health_http(h_bind, Arc::clone(&state)).await {
+                    Ok((h_addr, h)) => {
+                        tracing::info!(health_addr = %h_addr, "lanlock-server health probe listener active");
+                        Some(h)
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "lanlock-server run: failed binding health listener {h_bind}: {e}"
+                        );
+                        unlock_handle.abort();
+                        if let Some(wh) = webui_handle {
+                            wh.abort();
+                        }
+                        if let Some(ah) = admin_handle {
+                            ah.abort();
+                        }
+                        if let Some(mh) = metrics_handle {
+                            mh.abort();
+                        }
+                        if let Some(ph) = beacon_probe_handle {
+                            ph.abort();
+                        }
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                None
+            };
+
             let _ = tokio::signal::ctrl_c().await;
             unlock_handle.abort();
             if let Some(wh) = webui_handle {
@@ -493,6 +619,15 @@ async fn main() -> ExitCode {
             }
             if let Some(ah) = admin_handle {
                 ah.abort();
+            }
+            if let Some(mh) = metrics_handle {
+                mh.abort();
+            }
+            if let Some(ph) = beacon_probe_handle {
+                ph.abort();
+            }
+            if let Some(hh) = health_handle {
+                hh.abort();
             }
             ExitCode::SUCCESS
         }

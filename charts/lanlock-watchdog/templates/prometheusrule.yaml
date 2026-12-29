@@ -1,0 +1,47 @@
+{{- if and .Values.metrics.enabled .Values.metrics.prometheusRule.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "lanlock-watchdog.fullname" . }}
+  labels:
+    {{- include "lanlock-watchdog.labels" . | nindent 4 }}
+    {{- with .Values.metrics.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: lanlock-watchdog.rules
+      rules:
+        - alert: LanLockWatchdogTripped
+          expr: lanlock_watchdog_state{state="tripped"} == 1
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "LAN Lock Watchdog dead-man switch has TRIPPED"
+            description: "Server {{ "{{ $labels.server_id }}" }} exceeded its silence timeframe; Watchdog is latched TRIPPED."
+        - alert: LanLockWatchdogWarning
+          expr: lanlock_watchdog_state{state="warning"} == 1
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "LAN Lock Watchdog entered pre-trip WARNING state"
+            description: "Server {{ "{{ $labels.server_id }}" }} has not checked in; dead-man trip approaching."
+        - alert: LanLockWatchdogTargetDeliveryFailed
+          expr: lanlock_watchdog_target_delivery_status{status="failed"} == 1 or lanlock_watchdog_target_pending_retries > 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "LAN Lock Watchdog failed to update dead-man target"
+            description: "Target {{ "{{ $labels.target_id }}" }} ({{ "{{ $labels.kind }}" }}) for server {{ "{{ $labels.server_id }}" }} is failing delivery."
+        - alert: LanLockWatchdogAdminAuthFailureSpike
+          expr: increase(lanlock_watchdog_admin_auth_failures_total[10m]) >= 5
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Spike in LAN Lock Watchdog authentication failures"
+            description: "At least 5 rejected auth attempts on surface {{ "{{ $labels.surface }}" }} in 10 minutes."
+{{- end }}

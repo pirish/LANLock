@@ -13,6 +13,9 @@ StateDirectoryMode=0700
 ConfigurationDirectory=lanlock-server
 EnvironmentFile=-/etc/lanlock-server/lanlock-server.env
 # Bind :7443 for early-boot client unlocks; restrict --webui-bind to your trusted LAN / management VLAN IP.
+# Optional Prometheus metrics (disabled by default): set LANLOCK_METRICS_BIND=127.0.0.1:9108 (and
+# optionally --metrics-auth-token-env / --metrics-tls-cert / --metrics-tls-key / --metrics-per-client-labels)
+# in /etc/lanlock-server/lanlock-server.env or a systemd drop-in override.
 ExecStart=/usr/local/bin/lanlock-server run \
     --data-dir /var/lib/lanlock-server \
     --bind 0.0.0.0:7443 \

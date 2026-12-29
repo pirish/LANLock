@@ -2,6 +2,7 @@ pub mod actuators;
 pub mod alerts;
 pub mod engine;
 pub mod http;
+pub mod metrics;
 pub mod model;
 pub mod protocol;
 pub mod rfc2136;
@@ -36,6 +37,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     engine::recover_state_on_startup,
+    metrics::WatchdogMetrics,
     model::WatchdogMetaRecord,
     store::{SqliteWatchdogStore, WatchdogStore},
 };
@@ -99,6 +101,7 @@ pub struct WatchdogRuntimeState {
     pub trackers: Arc<Mutex<HashMap<String, ServerMonotonicTracker>>>,
     pub http_client: reqwest::Client,
     pub started_at: Instant,
+    pub metrics: Arc<WatchdogMetrics>,
 }
 
 impl WatchdogRuntimeState {
@@ -139,6 +142,7 @@ impl WatchdogRuntimeState {
                 .build()
                 .expect("failed to build watchdog reqwest client"),
             started_at: Instant::now(),
+            metrics: Arc::new(WatchdogMetrics::new()),
         };
         recover_state_on_startup(&state);
         state

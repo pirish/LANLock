@@ -27,6 +27,7 @@ use crate::{
     backup::{export_encrypted_backup_bytes, verify_encrypted_backup_bytes, BackupVerifySummary},
     esp32::{export_esp32_bundle_bytes, DEFAULT_ESP32_KDF_ITERATIONS},
     health::{probe_all_beacons, probe_beacon_health, BeaconHealthStatus},
+    metrics::{ServerAuthSurface, ServerBackupOp},
     ServerRuntimeState,
 };
 
@@ -288,6 +289,9 @@ impl ServerManagementService for LocalManagementService {
                     ReasonCode::AuthFailed,
                     format!("mgmt_login_failed:{username}:{client_origin}"),
                 );
+                self.state
+                    .metrics
+                    .record_admin_auth_failure(ServerAuthSurface::WebUi);
                 if let Some(secs) = locked {
                     return Err(ManagementError::LockedOut(secs));
                 }
@@ -721,10 +725,11 @@ impl ServerManagementService for LocalManagementService {
                         .await;
                 Ok(vec![st])
             } else {
-                Ok(
+                let res =
                     probe_all_beacons(&self.state.http_client, &relays, Duration::from_secs(3))
-                        .await,
-                )
+                        .await;
+                self.state.metrics.update_beacon_health(res.clone());
+                Ok(res)
             }
         })
     }
@@ -781,7 +786,7 @@ impl ServerManagementService for LocalManagementService {
                 )
             })?;
             let (tls_cert, tls_key) = self.state.tls_pems();
-            let bytes = export_encrypted_backup_bytes(
+            let bytes = match export_encrypted_backup_bytes(
                 self.state.store.as_ref(),
                 &meta,
                 &self.state.server_sk(),
@@ -789,8 +794,20 @@ impl ServerManagementService for LocalManagementService {
                 &tls_cert,
                 &tls_key,
                 passphrase,
-            )
-            .map_err(|e| ManagementError::Validation(e.to_string()))?;
+            ) {
+                Ok(b) => {
+                    self.state
+                        .metrics
+                        .record_backup_op(ServerBackupOp::Export, true);
+                    b
+                }
+                Err(e) => {
+                    self.state
+                        .metrics
+                        .record_backup_op(ServerBackupOp::Export, false);
+                    return Err(ManagementError::Validation(e.to_string()));
+                }
+            };
             self.record_admin_audit(
                 None,
                 AuditOutcome::BackupExported,
@@ -807,8 +824,20 @@ impl ServerManagementService for LocalManagementService {
         passphrase: &'a str,
     ) -> BoxFuture<'a, Result<BackupVerifySummary, ManagementError>> {
         Box::pin(async move {
-            verify_encrypted_backup_bytes(archive_bytes, passphrase)
-                .map_err(|e| ManagementError::Validation(e.to_string()))
+            match verify_encrypted_backup_bytes(archive_bytes, passphrase) {
+                Ok(s) => {
+                    self.state
+                        .metrics
+                        .record_backup_op(ServerBackupOp::Verify, true);
+                    Ok(s)
+                }
+                Err(e) => {
+                    self.state
+                        .metrics
+                        .record_backup_op(ServerBackupOp::Verify, false);
+                    Err(ManagementError::Validation(e.to_string()))
+                }
+            }
         })
     }
 

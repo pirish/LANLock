@@ -1,0 +1,47 @@
+{{- if and .Values.metrics.enabled .Values.metrics.prometheusRule.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "lanlock-beacon.fullname" . }}
+  labels:
+    {{- include "lanlock-beacon.labels" . | nindent 4 }}
+    {{- with .Values.metrics.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: lanlock-beacon.rules
+      rules:
+        - alert: LanLockPanicArmed
+          expr: lanlock_beacon_panic_active == 1
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "LAN Lock off-site beacon panic mode is ARMED"
+            description: "Panic mode is active (scope={{ "{{ $labels.scope }}" }}) on off-site beacon."
+        - alert: LanLockBeaconDeadManLockdown
+          expr: lanlock_beacon_deadman_lockdown_active == 1
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "LAN Lock off-site beacon is in DEAD-MAN LOCKDOWN"
+            description: "Dead-man switch lockdown is active on off-site beacon; automatic share release is blocked."
+        - alert: LanLockDuressDirectiveIssued
+          expr: increase(lanlock_beacon_duress_directives_total[15m]) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "LAN Lock off-site beacon issued a signed duress directive"
+            description: "Duress action {{ "{{ $labels.action }}" }} was emitted by off-site beacon."
+        - alert: LanLockBeaconAdminAuthFailureSpike
+          expr: increase(lanlock_beacon_admin_auth_failures_total[10m]) >= 5
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Spike in LAN Lock beacon authentication failures"
+            description: "At least 5 rejected auth attempts on surface {{ "{{ $labels.surface }}" }} in 10 minutes."
+{{- end }}

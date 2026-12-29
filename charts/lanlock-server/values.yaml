@@ -37,6 +37,32 @@ service:
     type: ClusterIP
     port: 8443
     annotations: {}
+  metrics:
+    type: ClusterIP
+    annotations: {}
+
+metrics:
+  enabled: false
+  port: 9108
+  # Optional Kubernetes Secret holding a static Bearer token required on /metrics.
+  authTokenSecretName: ""
+  authTokenSecretKey: "token"
+  # Optional Kubernetes TLS Secret (tls.crt / tls.key) for native HTTPS on the metrics listener.
+  tlsSecretName: ""
+  # Opt-in per-enrolled-client metric labels (unknown callers always bucketed as "unknown").
+  perClientLabels: false
+  # Background off-site beacon probe interval in seconds for cached metrics (0 disables probing).
+  beaconProbeSecs: 60
+  annotations:
+    enabled: false
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+  prometheusRule:
+    enabled: false
+    labels: {}
 
 ingress:
   enabled: false

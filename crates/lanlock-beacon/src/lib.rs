@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod asn;
 pub mod handler;
+pub mod metrics;
 
 use std::{
     collections::HashMap,
@@ -10,6 +11,10 @@ use std::{
 };
 
 use axum::{
+    extract::{Request, State},
+    http::StatusCode,
+    middleware::{self, Next},
+    response::Response,
     routing::{get, post},
     Router,
 };
@@ -26,7 +31,10 @@ use lanlock_proto::{
     handshake::{SessionCipher, DEFAULT_CHALLENGE_TTL},
 };
 
-use crate::asn::AsnResolver;
+use crate::{
+    asn::AsnResolver,
+    metrics::{livez_handler, readyz_handler, BeaconAuthSurface, BeaconMetrics},
+};
 
 pub struct PendingBeaconChallenge {
     pub client_id: [u8; 16],
@@ -113,6 +121,7 @@ pub struct BeaconRuntimeState {
     pub trusted_proxies: Vec<IpNet>,
     pub started_at: Instant,
     pub token_store: Arc<EnrollmentTokenStore>,
+    pub metrics: Arc<BeaconMetrics>,
 }
 
 impl BeaconRuntimeState {
@@ -142,6 +151,7 @@ impl BeaconRuntimeState {
             trusted_proxies: Vec::new(),
             started_at: Instant::now(),
             token_store: Arc::new(EnrollmentTokenStore::new()),
+            metrics: Arc::new(BeaconMetrics::new()),
         }
     }
 
@@ -156,8 +166,25 @@ impl BeaconRuntimeState {
     }
 }
 
+async fn beacon_admin_auth_metrics_middleware(
+    State(state): State<Arc<BeaconRuntimeState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let is_admin_path = req.uri().path().starts_with("/v1/admin/");
+    let resp = next.run(req).await;
+    if is_admin_path && resp.status() == StatusCode::UNAUTHORIZED {
+        state
+            .metrics
+            .record_admin_auth_failure(BeaconAuthSurface::AdminApi);
+    }
+    resp
+}
+
 pub fn build_router(state: Arc<BeaconRuntimeState>) -> Router {
     Router::new()
+        .route("/livez", get(livez_handler))
+        .route("/readyz", get(readyz_handler))
         .route("/v1/beacon/exchange", post(handler::exchange_handler))
         .route("/v1/admin/enroll", post(admin::enroll_handler))
         .route("/v1/admin/rotate", post(admin::rotate_handler))
@@ -178,6 +205,10 @@ pub fn build_router(state: Arc<BeaconRuntimeState>) -> Router {
             post(admin::duress_policy_handler),
         )
         .route("/v1/admin/audit/export", get(admin::audit_export_handler))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            beacon_admin_auth_metrics_middleware,
+        ))
         .with_state(state)
 }
 

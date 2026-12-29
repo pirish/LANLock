@@ -200,10 +200,29 @@ jobs:
             helm lint --strict "charts/${chart}"
             helm template "test-${chart}" "charts/${chart}" >/dev/null
             helm template "test-${chart}-ingress" "charts/${chart}" --set ingress.enabled=true >/dev/null
+            helm template "test-${chart}-metrics-annot" "charts/${chart}" \
+              --set metrics.enabled=true \
+              --set metrics.annotations.enabled=true >/dev/null
+            helm template "test-${chart}-metrics-operator" "charts/${chart}" \
+              --set metrics.enabled=true \
+              --set metrics.authTokenSecretName=metrics-auth \
+              --set metrics.tlsSecretName=metrics-tls \
+              --set metrics.serviceMonitor.enabled=true \
+              --set metrics.prometheusRule.enabled=true >/dev/null
           done
           helm template test-server-nowebui charts/lanlock-server --set server.webui.enabled=false >/dev/null
+          helm template test-server-perclient charts/lanlock-server \
+            --set metrics.enabled=true \
+            --set metrics.perClientLabels=true >/dev/null
           helm template test-beacon-tls charts/lanlock-beacon --set beacon.existingSecret=beacon-keys --set beacon.tlsSecretName=beacon-tls >/dev/null
           helm template test-watchdog-admin charts/lanlock-watchdog --set watchdog.enableRemoteAdmin=true --set watchdog.tlsSecretName=wd-tls >/dev/null
+          python3 - <<'PY'
+          import pathlib, yaml
+          for p in ("deploy/monitoring/lanlock-alerts.yml", "deploy/monitoring/prometheus-scrape-example.yml"):
+              data = yaml.safe_load(pathlib.Path(p).read_text())
+              assert isinstance(data, dict) and data, f"empty or invalid YAML: {p}"
+          print("Monitoring YAML validation passed.")
+          PY
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3

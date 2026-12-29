@@ -17,3 +17,26 @@ spec:
       protocol: TCP
   selector:
     {{- include "lanlock-watchdog.selectorLabels" . | nindent 4 }}
+{{- if .Values.metrics.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "lanlock-watchdog.fullname" . }}-metrics
+  labels:
+    {{- include "lanlock-watchdog.labels" . | nindent 4 }}
+    app.kubernetes.io/component: metrics
+  {{- with .Values.service.metrics.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.metrics.type | default "ClusterIP" }}
+  ports:
+    - name: metrics
+      port: {{ .Values.metrics.port }}
+      targetPort: metrics
+      protocol: TCP
+  selector:
+    {{- include "lanlock-watchdog.selectorLabels" . | nindent 4 }}
+{{- end }}

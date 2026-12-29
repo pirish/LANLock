@@ -12,9 +12,17 @@ spec:
       {{- include "lanlock-server.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      {{- with .Values.podAnnotations }}
+      {{- if or .Values.podAnnotations (and .Values.metrics.enabled .Values.metrics.annotations.enabled) }}
       annotations:
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if and .Values.metrics.enabled .Values.metrics.annotations.enabled }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.metrics.port | quote }}
+        prometheus.io/path: "/metrics"
+        prometheus.io/scheme: {{ ternary "https" "http" (ne .Values.metrics.tlsSecretName "") | quote }}
+        {{- end }}
       {{- end }}
       labels:
         {{- include "lanlock-server.selectorLabels" . | nindent 8 }}
@@ -53,12 +61,40 @@ spec:
             - --watchdog-cached-grace-secs
             - {{ .Values.server.watchdog.cachedGraceSecs | quote }}
             {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - --metrics-bind
+            - {{ printf "0.0.0.0:%d" (int .Values.metrics.port) | quote }}
+            - --metrics-beacon-probe-secs
+            - {{ .Values.metrics.beaconProbeSecs | quote }}
+            {{- if .Values.metrics.authTokenSecretName }}
+            - --metrics-auth-token-env
+            - LANLOCK_METRICS_AUTH_TOKEN
+            {{- end }}
+            {{- if .Values.metrics.tlsSecretName }}
+            - --metrics-tls-cert
+            - /etc/lanlock-metrics-tls/tls.crt
+            - --metrics-tls-key
+            - /etc/lanlock-metrics-tls/tls.key
+            {{- end }}
+            {{- if .Values.metrics.perClientLabels }}
+            - --metrics-per-client-labels
+            {{- end }}
+            {{- end }}
             {{- range .Values.server.extraArgs }}
             - {{ . | quote }}
             {{- end }}
-          {{- with .Values.server.env }}
+          {{- if or .Values.server.env (and .Values.metrics.enabled .Values.metrics.authTokenSecretName) }}
           env:
+            {{- if and .Values.metrics.enabled .Values.metrics.authTokenSecretName }}
+            - name: LANLOCK_METRICS_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.metrics.authTokenSecretName }}
+                  key: {{ .Values.metrics.authTokenSecretKey | default "token" }}
+            {{- end }}
+            {{- with .Values.server.env }}
             {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- end }}
           ports:
             - name: unlock
@@ -69,14 +105,43 @@ spec:
               containerPort: {{ .Values.server.webui.port }}
               protocol: TCP
             {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+            {{- end }}
           livenessProbe:
+            {{- if .Values.metrics.enabled }}
+            httpGet:
+              path: /livez
+              port: metrics
+              scheme: {{ ternary "HTTPS" "HTTP" (ne .Values.metrics.tlsSecretName "") }}
+            {{- else if .Values.server.webui.enabled }}
+            httpGet:
+              path: /livez
+              port: webui
+              scheme: HTTPS
+            {{- else }}
             tcpSocket:
               port: unlock
+            {{- end }}
             initialDelaySeconds: 10
             periodSeconds: 20
           readinessProbe:
+            {{- if .Values.metrics.enabled }}
+            httpGet:
+              path: /readyz
+              port: metrics
+              scheme: {{ ternary "HTTPS" "HTTP" (ne .Values.metrics.tlsSecretName "") }}
+            {{- else if .Values.server.webui.enabled }}
+            httpGet:
+              path: /readyz
+              port: webui
+              scheme: HTTPS
+            {{- else }}
             tcpSocket:
               port: unlock
+            {{- end }}
             initialDelaySeconds: 5
             periodSeconds: 10
           securityContext:
@@ -88,12 +153,22 @@ spec:
               mountPath: {{ .Values.server.dataDir }}
             - name: tmp
               mountPath: /tmp
+            {{- if and .Values.metrics.enabled .Values.metrics.tlsSecretName }}
+            - name: metrics-tls
+              mountPath: /etc/lanlock-metrics-tls
+              readOnly: true
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
         {{- if not .Values.persistence.enabled }}
         - name: data
           emptyDir: {}
+        {{- end }}
+        {{- if and .Values.metrics.enabled .Values.metrics.tlsSecretName }}
+        - name: metrics-tls
+          secret:
+            secretName: {{ .Values.metrics.tlsSecretName }}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

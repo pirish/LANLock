@@ -12,9 +12,17 @@ spec:
       {{- include "lanlock-watchdog.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      {{- with .Values.podAnnotations }}
+      {{- if or .Values.podAnnotations (and .Values.metrics.enabled .Values.metrics.annotations.enabled) }}
       annotations:
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if and .Values.metrics.enabled .Values.metrics.annotations.enabled }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.metrics.port | quote }}
+        prometheus.io/path: "/metrics"
+        prometheus.io/scheme: {{ ternary "https" "http" (ne .Values.metrics.tlsSecretName "") | quote }}
+        {{- end }}
       {{- end }}
       labels:
         {{- include "lanlock-watchdog.selectorLabels" . | nindent 8 }}
@@ -45,25 +53,57 @@ spec:
             - --tls-key
             - /etc/lanlock-tls/tls.key
             {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - --metrics-bind
+            - {{ printf "0.0.0.0:%d" (int .Values.metrics.port) | quote }}
+            {{- if .Values.metrics.authTokenSecretName }}
+            - --metrics-auth-token-env
+            - LANLOCK_METRICS_AUTH_TOKEN
+            {{- end }}
+            {{- if .Values.metrics.tlsSecretName }}
+            - --metrics-tls-cert
+            - /etc/lanlock-metrics-tls/tls.crt
+            - --metrics-tls-key
+            - /etc/lanlock-metrics-tls/tls.key
+            {{- end }}
+            {{- end }}
             {{- range .Values.watchdog.extraArgs }}
             - {{ . | quote }}
             {{- end }}
-          {{- with .Values.watchdog.env }}
+          {{- if or .Values.watchdog.env (and .Values.metrics.enabled .Values.metrics.authTokenSecretName) }}
           env:
+            {{- if and .Values.metrics.enabled .Values.metrics.authTokenSecretName }}
+            - name: LANLOCK_METRICS_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.metrics.authTokenSecretName }}
+                  key: {{ .Values.metrics.authTokenSecretKey | default "token" }}
+            {{- end }}
+            {{- with .Values.watchdog.env }}
             {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- end }}
           ports:
             - name: watchdog
               containerPort: {{ .Values.watchdog.port }}
               protocol: TCP
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+            {{- end }}
           livenessProbe:
-            tcpSocket:
+            httpGet:
+              path: /livez
               port: watchdog
+              scheme: {{ ternary "HTTPS" "HTTP" (ne .Values.watchdog.tlsSecretName "") }}
             initialDelaySeconds: 10
             periodSeconds: 20
           readinessProbe:
-            tcpSocket:
+            httpGet:
+              path: /readyz
               port: watchdog
+              scheme: {{ ternary "HTTPS" "HTTP" (ne .Values.watchdog.tlsSecretName "") }}
             initialDelaySeconds: 5
             periodSeconds: 10
           securityContext:
@@ -80,6 +120,11 @@ spec:
               mountPath: /etc/lanlock-tls
               readOnly: true
             {{- end }}
+            {{- if and .Values.metrics.enabled .Values.metrics.tlsSecretName }}
+            - name: metrics-tls
+              mountPath: /etc/lanlock-metrics-tls
+              readOnly: true
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
@@ -91,6 +136,11 @@ spec:
         - name: tls
           secret:
             secretName: {{ .Values.watchdog.tlsSecretName }}
+        {{- end }}
+        {{- if and .Values.metrics.enabled .Values.metrics.tlsSecretName }}
+        - name: metrics-tls
+          secret:
+            secretName: {{ .Values.metrics.tlsSecretName }}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

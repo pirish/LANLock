@@ -102,6 +102,12 @@ kubectl -n lanlock-offsite exec -it lanlock-watchdog-0 -- \
 
 ---
 
+## Prometheus Monitoring in Kubernetes
+
+All three Helm charts support dedicated internal Prometheus `/metrics` Services, HTTP/HTTPS `/livez` & `/readyz` probes, optional `prometheus.io/*` annotations, and opt-in Prometheus Operator `ServiceMonitor` and `PrometheusRule` CRDs (all disabled by default). See **[Prometheus Metrics & Service Monitoring Guide](monitoring-prometheus.md)** for full values, Bearer/TLS secret setup, and the complete metric catalog.
+
+---
+
 ## CI & Release Automation
 
 - **Every Push & PR** ([ci.yml](../.github/workflows/ci.yml)): Runs `helm lint --strict`, renders all chart configurations via `helm template`, and verifies all 3 `Dockerfile` build targets with Docker Buildx.

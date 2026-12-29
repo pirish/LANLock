@@ -4,6 +4,7 @@ Operational guides, architecture references, and runbooks for **LAN Lock** — u
 
 ## Guides
 
+- **[Prometheus Metrics & Service Monitoring Guide](./monitoring-prometheus.md)**: Dedicated opt-in `/metrics` listeners (`lanlock-server`, `lanlock-beacon`, `lanlock-watchdog`), `/livez` + `/readyz` probes, Bearer/TLS hardening, Kubernetes `ServiceMonitor` & `PrometheusRule` integration, metric catalog, and starter alerting rules.
 - **[Container Images & Kubernetes Helm Charts Guide](./containers-and-helm.md)**: Multi-arch GHCR Docker images (`lanlock-server`, `lanlock-beacon`, `lanlock-watchdog`) and hardened Kubernetes Helm charts (`charts/`) with off-site separation, PVC persistence, and OCI publishing.
 - **[ESP32 / MicroPython Companion Server Guide](./esp32-companion.md)**: Sub-watt MicroPython `CORE_UNLOCK_V1` server companion, encrypted `LANLOCK_ESP32_V1` bundle export/migration, USB/serial provisioning, and ESP32 Flash Encryption / Secure Boot v2 hardening.
 - **[Server Terminal User Interface (TUI) Guide](./server-tui.md)**: Headless keyboard-driven `lanlock-tui` (local-direct mode working with Web UI disabled, plus optional remote HTTPS mode with strict leaf TLS SHA-256 pinning).
@@ -23,6 +24,7 @@ Operational guides, architecture references, and runbooks for **LAN Lock** — u
 - [Feature 005 — RHEL Anaconda Installer Plugin for Day-Zero Enrollment](../specs/005-rhel-anaconda-installer-plugin/spec.md)
 - [Feature 006 — Lock-Server Verification Watchdog & Automated Dead-Man Switch](../specs/006-watchdog-dead-man-switch/spec.md)
 - [Feature 007 — Post-v1 Ecosystem Expansion (ESP32 Companion, Server TUI, Debian/Arch Clients, Clevis & `systemd-cryptsetup`)](../specs/007-post-v1-ecosystem-expansion/spec.md)
+- [Feature 008 — Prometheus Metrics & Service Monitoring](../specs/008-prometheus-metrics-monitoring/spec.md)
 
 ## Development & Pre-Commit Checks
 

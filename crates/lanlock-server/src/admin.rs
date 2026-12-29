@@ -2,8 +2,10 @@ use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
     body::Bytes,
-    extract::State,
+    extract::{Request, State},
     http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::Response,
     routing::{get, post},
     Json, Router,
 };
@@ -833,8 +835,24 @@ async fn bootstrap_handler(
     }))
 }
 
+async fn admin_auth_metrics_middleware(
+    State(state): State<Arc<ServerRuntimeState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let resp = next.run(req).await;
+    if resp.status() == StatusCode::UNAUTHORIZED {
+        state
+            .metrics
+            .record_admin_auth_failure(crate::metrics::ServerAuthSurface::AdminApi);
+    }
+    resp
+}
+
 pub fn build_admin_router(state: Arc<ServerRuntimeState>) -> Router {
     Router::new()
+        .route("/livez", get(crate::metrics::livez_handler))
+        .route("/readyz", get(crate::metrics::readyz_handler))
         .route("/v1/admin/identity", get(identity_handler))
         .route("/v1/admin/bootstrap", get(bootstrap_handler))
         .route("/v1/admin/enroll", post(enroll_handler))
@@ -845,6 +863,10 @@ pub fn build_admin_router(state: Arc<ServerRuntimeState>) -> Router {
         .route("/v1/admin/clients/reauthorize", post(reauthorize_handler))
         .route("/v1/admin/policy/duress", post(duress_policy_handler))
         .route("/v1/admin/audit/export", get(audit_export_handler))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            admin_auth_metrics_middleware,
+        ))
         .with_state(state)
 }
 

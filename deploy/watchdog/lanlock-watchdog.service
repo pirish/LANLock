@@ -10,6 +10,9 @@ User=lanlock-watchdog
 Group=lanlock-watchdog
 StateDirectory=lanlock-watchdog
 StateDirectoryMode=0700
+# Optional Prometheus metrics (disabled by default): pass --metrics-bind <ip>:9110 with
+# --metrics-auth-token-env LANLOCK_METRICS_TOKEN --metrics-tls-cert ... --metrics-tls-key ...
+# via an EnvironmentFile + systemd drop-in override (never expose metrics unauthenticated on WAN).
 ExecStart=/usr/local/bin/lanlock-watchdog run \
   --data-dir /var/lib/lanlock-watchdog \
   --bind 0.0.0.0:8553 \

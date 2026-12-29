@@ -1,6 +1,7 @@
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
+    time::Instant,
 };
 
 use axum::{
@@ -30,7 +31,9 @@ use lanlock_proto::{
 };
 use uuid::Uuid;
 
-use crate::{asn::extract_source_ip, BeaconRuntimeState, PendingBeaconChallenge};
+use crate::{
+    asn::extract_source_ip, metrics::BeaconShareOutcome, BeaconRuntimeState, PendingBeaconChallenge,
+};
 
 pub async fn exchange_handler(
     State(state): State<Arc<BeaconRuntimeState>>,
@@ -211,7 +214,11 @@ fn handle_beacon_share_request(
     frame: &Frame,
     hint_nonce: Option<[u8; 32]>,
 ) -> (StatusCode, [(header::HeaderName, &'static str); 1], Vec<u8>) {
+    let started = Instant::now();
     if !frame.header.is_encrypted() {
+        state
+            .metrics
+            .record_share_request(BeaconShareOutcome::Error, started.elapsed());
         return error_http_response(
             ReasonCode::MalformedFrame,
             "BEACON_SHARE_REQUEST must be encrypted",
@@ -237,6 +244,9 @@ fn handle_beacon_share_request(
                 state.monotonic_ms(),
             );
             state.record_audit(ev);
+            state
+                .metrics
+                .record_share_request(BeaconShareOutcome::ReplayRejected, started.elapsed());
             return error_http_response(
                 ReasonCode::NonceExpiredOrReplayed,
                 "challenge nonce expired, replayed, or AEAD failed",
@@ -247,6 +257,9 @@ fn handle_beacon_share_request(
     let req = match BeaconShareRequest::decode(&plaintext) {
         Ok(r) => r,
         Err(_) => {
+            state
+                .metrics
+                .record_share_request(BeaconShareOutcome::Error, started.elapsed());
             return seal_beacon_response(
                 &mut pending.cipher,
                 deny_beacon(ReasonCode::MalformedFrame, None),
@@ -266,6 +279,9 @@ fn handle_beacon_share_request(
             now_ms,
         );
         state.record_audit(ev);
+        state
+            .metrics
+            .record_share_request(BeaconShareOutcome::ReplayRejected, started.elapsed());
         return seal_beacon_response(
             &mut pending.cipher,
             deny_beacon(ReasonCode::NonceExpiredOrReplayed, None),
@@ -283,6 +299,9 @@ fn handle_beacon_share_request(
             now_ms,
         );
         state.record_audit(ev);
+        state
+            .metrics
+            .record_share_request(BeaconShareOutcome::RateLimited, started.elapsed());
         return seal_beacon_response(
             &mut pending.cipher,
             deny_beacon(ReasonCode::RateLimited, Some(retry_after)),
@@ -300,6 +319,9 @@ fn handle_beacon_share_request(
                 now_ms,
             );
             state.record_audit(ev);
+            state
+                .metrics
+                .record_share_request(BeaconShareOutcome::DeniedUnauthorized, started.elapsed());
             return seal_beacon_response(
                 &mut pending.cipher,
                 deny_beacon(ReasonCode::UnknownClient, None),
@@ -311,6 +333,9 @@ fn handle_beacon_share_request(
     let client_pk = match verifying_key_from_bytes(&record.client_ed25519_pk) {
         Ok(pk) => pk,
         Err(_) => {
+            state
+                .metrics
+                .record_share_request(BeaconShareOutcome::Error, started.elapsed());
             return seal_beacon_response(
                 &mut pending.cipher,
                 deny_beacon(ReasonCode::AuthFailed, None),
@@ -336,6 +361,9 @@ fn handle_beacon_share_request(
             now_ms,
         );
         state.record_audit(ev);
+        state
+            .metrics
+            .record_share_request(BeaconShareOutcome::DeniedUnauthorized, started.elapsed());
         return seal_beacon_response(
             &mut pending.cipher,
             deny_beacon(ReasonCode::AuthFailed, None),
@@ -352,6 +380,9 @@ fn handle_beacon_share_request(
             now_ms,
         );
         state.record_audit(ev);
+        state
+            .metrics
+            .record_share_request(BeaconShareOutcome::DeniedUnauthorized, started.elapsed());
         return seal_beacon_response(
             &mut pending.cipher,
             deny_beacon(ReasonCode::ClientRevoked, None),
@@ -376,6 +407,9 @@ fn handle_beacon_share_request(
                 now_ms,
             );
             state.record_audit(ev);
+            state
+                .metrics
+                .record_share_request(BeaconShareOutcome::DeniedUnauthorized, started.elapsed());
             return seal_beacon_response(
                 &mut pending.cipher,
                 deny_beacon(ReasonCode::ClientLockedOut, None),
@@ -427,6 +461,10 @@ fn handle_beacon_share_request(
                 ev.trigger_source = Some(trigger_src);
                 ev.duress_action = Some(action);
                 state.record_audit(ev);
+                state.metrics.record_duress_directive(action);
+                state
+                    .metrics
+                    .record_share_request(BeaconShareOutcome::DeniedPanic, started.elapsed());
                 return seal_beacon_response(
                     &mut pending.cipher,
                     BeaconShareResponse {
@@ -452,6 +490,9 @@ fn handle_beacon_share_request(
         ev.verdict = Some(PolicyVerdict::Lockout);
         ev.trigger_source = Some(trigger_src);
         state.record_audit(ev);
+        state
+            .metrics
+            .record_share_request(BeaconShareOutcome::DeniedPanic, started.elapsed());
         return seal_beacon_response(
             &mut pending.cipher,
             deny_beacon(ReasonCode::AdminPanicActive, None),
@@ -469,6 +510,9 @@ fn handle_beacon_share_request(
         ev.verdict = Some(PolicyVerdict::Lockout);
         ev.trigger_source = Some("deadman_lockdown".to_string());
         state.record_audit(ev);
+        state
+            .metrics
+            .record_share_request(BeaconShareOutcome::DeniedDeadman, started.elapsed());
         return seal_beacon_response(
             &mut pending.cipher,
             deny_beacon(ReasonCode::DeadmanLockdown, None),
@@ -503,6 +547,9 @@ fn handle_beacon_share_request(
             now_ms,
         );
         state.record_audit(ev);
+        state
+            .metrics
+            .record_share_request(BeaconShareOutcome::DeniedUnauthorized, started.elapsed());
         return seal_beacon_response(
             &mut pending.cipher,
             deny_beacon(ReasonCode::PolicySignalMismatch, None),
@@ -521,6 +568,9 @@ fn handle_beacon_share_request(
                 now_ms,
             );
             state.record_audit(ev);
+            state
+                .metrics
+                .record_share_request(BeaconShareOutcome::Error, started.elapsed());
             return seal_beacon_response(
                 &mut pending.cipher,
                 deny_beacon(ReasonCode::EpochMismatch, None),
@@ -537,6 +587,9 @@ fn handle_beacon_share_request(
     ) {
         Ok(s) => s,
         Err(_) => {
+            state
+                .metrics
+                .record_share_request(BeaconShareOutcome::Error, started.elapsed());
             return seal_beacon_response(
                 &mut pending.cipher,
                 deny_beacon(ReasonCode::AuthFailed, None),
@@ -555,6 +608,9 @@ fn handle_beacon_share_request(
         now_ms,
     );
     state.record_audit(ev);
+    state
+        .metrics
+        .record_share_request(BeaconShareOutcome::Granted, started.elapsed());
 
     seal_beacon_response(
         &mut pending.cipher,

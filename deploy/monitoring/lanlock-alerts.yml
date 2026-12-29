@@ -1,0 +1,99 @@
+# Starter Prometheus alerting rules for LAN Lock Server, Off-Site Beacon, and Verification Watchdog.
+# Validate with: promtool check rules deploy/monitoring/lanlock-alerts.yml
+groups:
+  - name: lanlock.security
+    rules:
+      - alert: LanLockWatchdogTripped
+        expr: lanlock_watchdog_state{state="tripped"} == 1
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LAN Lock Watchdog dead-man switch has TRIPPED"
+          description: "Monitored server {{ $labels.server_id }} exceeded its silence timeout; Watchdog is latched TRIPPED."
+
+      - alert: LanLockWatchdogWarning
+        expr: lanlock_watchdog_state{state="warning"} == 1
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LAN Lock Watchdog entered pre-trip WARNING state"
+          description: "Monitored server {{ $labels.server_id }} has missed check-ins and is approaching automatic dead-man trip."
+
+      - alert: LanLockWatchdogTargetDeliveryFailed
+        expr: lanlock_watchdog_target_delivery_status{status="failed"} == 1 or lanlock_watchdog_target_pending_retries > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LAN Lock Watchdog dead-man target delivery failing"
+          description: "Dead-man target {{ $labels.target_id }} ({{ $labels.kind }}) for server {{ $labels.server_id }} has failed or pending retries for >2m."
+
+      - alert: LanLockPanicArmed
+        expr: lanlock_server_panic_active == 1 or lanlock_beacon_panic_active == 1
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LAN Lock panic mode is ARMED"
+          description: "Emergency panic mode is active (scope={{ $labels.scope }})."
+
+      - alert: LanLockBeaconDeadManLockdown
+        expr: lanlock_beacon_deadman_lockdown_active == 1
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LAN Lock off-site beacon is in DEAD-MAN LOCKDOWN"
+          description: "Dead-man switch lockdown is active on the off-site beacon; automatic unlocks are blocked."
+
+      - alert: LanLockDuressDirectiveIssued
+        expr: increase(lanlock_server_duress_directives_total[15m]) > 0 or increase(lanlock_beacon_duress_directives_total[15m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LAN Lock signed duress directive issued"
+          description: "A signed duress directive (action={{ $labels.action }}) was emitted within the last 15 minutes."
+
+      - alert: LanLockAdminAuthFailureSpike
+        expr: >-
+          increase(lanlock_server_admin_auth_failures_total[10m]) >= 5
+          or increase(lanlock_beacon_admin_auth_failures_total[10m]) >= 5
+          or increase(lanlock_watchdog_admin_auth_failures_total[10m]) >= 5
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated authentication failures on LAN Lock management or metrics endpoint"
+          description: "At least 5 rejected auth attempts on surface {{ $labels.surface }} within 10 minutes."
+
+  - name: lanlock.availability
+    rules:
+      - alert: LanLockBeaconUnreachable
+        expr: lanlock_server_beacon_reachable == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Off-site beacon unreachable from LAN Lock server"
+          description: "Beacon {{ $labels.beacon_id }} has been unreachable for >2m; unattended boots will fail closed to console."
+
+      - alert: LanLockServerClientLockouts
+        expr: lanlock_server_clients{status="locked_out"} > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "One or more LAN Lock clients are locked out"
+          description: "{{ $value }} client(s) have remained in locked_out status for over 5 minutes."
+
+      - alert: LanLockBackupExportFailed
+        expr: increase(lanlock_server_backup_operations_total{operation="export",result="error"}[1h]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LAN Lock server encrypted backup export failed"
+          description: "Encrypted `.llbak` backup export failed within the last hour."

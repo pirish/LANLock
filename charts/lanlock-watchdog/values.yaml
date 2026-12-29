@@ -26,6 +26,28 @@ service:
   type: ClusterIP
   port: 8553
   annotations: {}
+  metrics:
+    type: ClusterIP
+    annotations: {}
+
+metrics:
+  enabled: false
+  port: 9110
+  # Optional Kubernetes Secret holding a static Bearer token required on /metrics.
+  authTokenSecretName: ""
+  authTokenSecretKey: "token"
+  # Optional Kubernetes TLS Secret (tls.crt / tls.key) for native HTTPS on the metrics listener.
+  tlsSecretName: ""
+  annotations:
+    enabled: false
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+  prometheusRule:
+    enabled: false
+    labels: {}
 
 ingress:
   enabled: false

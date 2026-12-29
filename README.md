@@ -67,6 +67,7 @@ LAN Lock eliminates single-premises seizure failure through four core guarantees
 Start with the full documentation index at **[docs/README.md](docs/README.md)** or jump directly to a guide:
 
 ### Operational Guides
+- **[Prometheus Metrics & Service Monitoring](docs/monitoring-prometheus.md)** — Dedicated opt-in `/metrics` listeners, `/livez` + `/readyz` health probes, Kubernetes `ServiceMonitor`/`PrometheusRule` integration, metric catalog, and starter alerting rules.
 - **[Container Images & Kubernetes Helm Charts](docs/containers-and-helm.md)** — Multi-arch GHCR Docker images (`lanlock-server`, `lanlock-beacon`, `lanlock-watchdog`) and Kubernetes Helm v3 deployments.
 - **[Server Appliance (Pi Zero), Management Web UI & Encrypted Backup](docs/server-appliance-and-webui.md)** — Pi Zero setup, TLS/TOTP hardening, local admin recovery, and `< 5 minute` `.llbak` migration.
 - **[Tiered Foreign-Network Policy, Active Lockdown & Duress Handling](docs/tiered-policy-and-duress.md)** — Four-tier verdicts (`ALLOW`, `SOFT_FAIL`, `LOCKOUT`, `DURESS`), confirmed hostile rules, panic runbook, and audit chain verification.
@@ -85,6 +86,7 @@ Start with the full documentation index at **[docs/README.md](docs/README.md)** 
 - [005 — RHEL Anaconda Installer Plugin for Day-Zero Enrollment](specs/005-rhel-anaconda-installer-plugin/spec.md)
 - [006 — Lock-Server Verification Watchdog & Automated Dead-Man Switch](specs/006-watchdog-dead-man-switch/spec.md)
 - [007 — Post-v1 Ecosystem Expansion (ESP32, Server TUI, Debian/Arch, Clevis & `systemd-cryptsetup`)](specs/007-post-v1-ecosystem-expansion/spec.md)
+- [008 — Prometheus Metrics & Service Monitoring](specs/008-prometheus-metrics-monitoring/spec.md)
 
 ---
 

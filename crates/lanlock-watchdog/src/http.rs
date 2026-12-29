@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::{
     engine::{activate_maintenance, cancel_maintenance, reset_and_rearm},
+    metrics::{livez_handler, readyz_handler, WatchdogAuthSurface, WatchdogCheckinOutcome},
     model::{MonitoredServerRecord, TargetDeliveryRecord, WatchdogState, WatchdogVerdict},
     protocol::{
         sign_checkin_response, verify_checkin_request_sig, WatchdogChallengeRequest,
@@ -40,7 +41,12 @@ fn require_watchdog_admin(
     state: &WatchdogRuntimeState,
     headers: &HeaderMap,
 ) -> Result<(), StatusCode> {
-    let bearer = extract_bearer(headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    let Some(bearer) = extract_bearer(headers) else {
+        state
+            .metrics
+            .record_admin_auth_failure(WatchdogAuthSurface::AdminApi);
+        return Err(StatusCode::UNAUTHORIZED);
+    };
     if state.verify_admin_token(bearer) {
         Ok(())
     } else {
@@ -53,6 +59,9 @@ fn require_watchdog_admin(
         );
         ev.trigger_source = Some("watchdog_remote_admin_unauthorized".to_string());
         state.record_audit(ev);
+        state
+            .metrics
+            .record_admin_auth_failure(WatchdogAuthSurface::AdminApi);
         Err(StatusCode::UNAUTHORIZED)
     }
 }
@@ -64,6 +73,9 @@ async fn challenge_handler(
 ) -> Result<Json<WatchdogChallengeResponse>, StatusCode> {
     let rl_key = format!("wd:chal:{}", peer.ip());
     if state.rate_limiter.check_and_record(&rl_key).is_err() {
+        state
+            .metrics
+            .record_checkin(WatchdogCheckinOutcome::RateLimited);
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     let req: WatchdogChallengeRequest =
@@ -117,21 +129,39 @@ async fn verify_handler(
         );
         ev.trigger_source = Some(format!("replay_or_expired_challenge:{}", req.server_id));
         state.record_audit(ev);
+        state
+            .metrics
+            .record_checkin(WatchdogCheckinOutcome::RejectedReplay);
         return Err(StatusCode::UNAUTHORIZED);
     };
 
     if pending.server_id != req.server_id {
+        state
+            .metrics
+            .record_checkin(WatchdogCheckinOutcome::RejectedAuth);
         return Err(StatusCode::UNAUTHORIZED);
     }
 
     let mut srv = state
         .store
         .get_server(&req.server_id)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
+        .map_err(|_| {
+            state.metrics.record_checkin(WatchdogCheckinOutcome::Error);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
+        .ok_or_else(|| {
+            state
+                .metrics
+                .record_checkin(WatchdogCheckinOutcome::RejectedAuth);
+            StatusCode::NOT_FOUND
+        })?;
 
-    let server_pk =
-        verifying_key_from_bytes(&srv.server_ed25519_pk).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let server_pk = verifying_key_from_bytes(&srv.server_ed25519_pk).map_err(|_| {
+        state
+            .metrics
+            .record_checkin(WatchdogCheckinOutcome::RejectedAuth);
+        StatusCode::UNAUTHORIZED
+    })?;
     if verify_checkin_request_sig(&server_pk, &req, &pending.watchdog_nonce_hex).is_err() {
         let mut ev = AuditEvent::new(
             AuditComponent::Watchdog,
@@ -142,6 +172,9 @@ async fn verify_handler(
         );
         ev.trigger_source = Some(format!("bad_server_sig:{}:ip={}", req.server_id, peer.ip()));
         state.record_audit(ev);
+        state
+            .metrics
+            .record_checkin(WatchdogCheckinOutcome::RejectedAuth);
         return Err(StatusCode::UNAUTHORIZED);
     }
 
@@ -157,6 +190,9 @@ async fn verify_handler(
         );
         ev.trigger_source = Some(format!("unauthorized_cidr:{}:{src_ip}", req.server_id));
         state.record_audit(ev);
+        state
+            .metrics
+            .record_checkin(WatchdogCheckinOutcome::RejectedSource);
         return Err(StatusCode::FORBIDDEN);
     }
     if !srv.allowed_asns.is_empty() {
@@ -174,6 +210,9 @@ async fn verify_handler(
                 req.server_id
             ));
             state.record_audit(ev);
+            state
+                .metrics
+                .record_checkin(WatchdogCheckinOutcome::RejectedSource);
             return Err(StatusCode::FORBIDDEN);
         }
     }
@@ -213,6 +252,9 @@ async fn verify_handler(
                 srv.server_id, req.reason
             ));
             state.record_audit(ev);
+            state
+                .metrics
+                .record_checkin(WatchdogCheckinOutcome::Accepted);
             (WatchdogVerdict::ArmedOk, srv.silence_timeout_secs)
         }
         WatchdogState::Maintenance => {
@@ -224,6 +266,9 @@ async fn verify_handler(
                 .as_ref()
                 .map(|m| m.remaining_secs_checkpoint)
                 .unwrap_or(0);
+            state
+                .metrics
+                .record_checkin(WatchdogCheckinOutcome::Accepted);
             (WatchdogVerdict::Maintenance, rem)
         }
         WatchdogState::Tripped => {
@@ -240,6 +285,9 @@ async fn verify_handler(
                 srv.server_id
             ));
             state.record_audit(ev);
+            state
+                .metrics
+                .record_checkin(WatchdogCheckinOutcome::RejectedWhileTripped);
             (WatchdogVerdict::LockedDown, 0)
         }
     };
@@ -389,6 +437,8 @@ pub fn build_watchdog_router(
     enable_remote_admin: bool,
 ) -> Router {
     let mut r = Router::new()
+        .route("/livez", get(livez_handler))
+        .route("/readyz", get(readyz_handler))
         .route("/v1/watchdog/challenge", post(challenge_handler))
         .route("/v1/watchdog/verify", post(verify_handler));
     if enable_remote_admin {

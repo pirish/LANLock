@@ -1,10 +1,12 @@
 use std::{
     collections::HashMap,
     sync::{atomic::Ordering, Arc},
+    time::Instant,
 };
 
 use lanlock_core::{
-    audit::{AuditComponent, AuditEvent, AuditOutcome},
+    audit::{AuditComponent, AuditEvent, AuditOutcome, SignalStatus},
+    metrics::SignalClass,
     model::{ClientStatus, PolicyVerdict},
     policy::{apply_soft_fail_dedup, evaluate_policy, PolicyDecision, PolicyEvalContext},
     ratelimit::{apply_failure_strike, MonotonicRateLimiter},
@@ -30,6 +32,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
+    metrics::ServerUnlockVerdict,
     relay::handle_relay_request,
     watchdog_client::{check_watchdog_verification, WatchdogUnlockCheck},
     PendingServerChallenge, ServerRuntimeState,
@@ -340,6 +343,7 @@ async fn process_attestation_submit(
     negotiated_caps: u32,
     submit: AttestationSubmit,
 ) -> UnlockDecision {
+    let started = Instant::now();
     let client_uuid = Uuid::from_bytes(hello.client_id);
     let now_ms = state.monotonic_ms();
 
@@ -365,6 +369,9 @@ async fn process_attestation_submit(
                 now_ms,
             );
             state.record_audit(ev);
+            state
+                .metrics
+                .record_unlock(ServerUnlockVerdict::Error, started.elapsed(), None);
             return deny_decision(ReasonCode::NonceExpiredOrReplayed, vec![], Some(1));
         }
     };
@@ -381,6 +388,10 @@ async fn process_attestation_submit(
                 now_ms,
             );
             state.record_audit(ev);
+            // Unknown/unregistered callers are strictly bucketed as `"unknown"` (`FR-058`).
+            state
+                .metrics
+                .record_unlock(ServerUnlockVerdict::Error, started.elapsed(), None);
             return deny_decision(ReasonCode::UnknownClient, vec![], None);
         }
     };
@@ -396,6 +407,11 @@ async fn process_attestation_submit(
                 now_ms,
             );
             state.record_audit(ev);
+            state.metrics.record_unlock(
+                ServerUnlockVerdict::Error,
+                started.elapsed(),
+                Some(client_uuid),
+            );
             return deny_decision(ReasonCode::PolicySignalMismatch, vec![], None);
         }
     };
@@ -403,7 +419,14 @@ async fn process_attestation_submit(
     // Verify client Ed25519 signature over transcript_1 || attestation_bundle
     let client_pk = match verifying_key_from_bytes(&client.client_ed25519_pk) {
         Ok(pk) => pk,
-        Err(_) => return deny_decision(ReasonCode::AuthFailed, vec![], None),
+        Err(_) => {
+            state.metrics.record_unlock(
+                ServerUnlockVerdict::Error,
+                started.elapsed(),
+                Some(client_uuid),
+            );
+            return deny_decision(ReasonCode::AuthFailed, vec![], None);
+        }
     };
     if verify_attestation_submit(&client_pk, &pending.transcript_1, &submit).is_err() {
         let locked = apply_failure_strike(
@@ -424,6 +447,14 @@ async fn process_attestation_submit(
             now_ms,
         );
         state.record_audit(ev);
+        let verdict = if locked {
+            ServerUnlockVerdict::Lockout
+        } else {
+            ServerUnlockVerdict::Error
+        };
+        state
+            .metrics
+            .record_unlock(verdict, started.elapsed(), Some(client_uuid));
         return deny_decision(ReasonCode::AuthFailed, vec![], None);
     }
 
@@ -437,6 +468,11 @@ async fn process_attestation_submit(
             now_ms,
         );
         state.record_audit(ev);
+        state.metrics.record_unlock(
+            ServerUnlockVerdict::SoftFail,
+            started.elapsed(),
+            Some(client_uuid),
+        );
         return deny_decision(ReasonCode::EpochMismatch, vec![], None);
     }
 
@@ -454,6 +490,12 @@ async fn process_attestation_submit(
             ev.verdict = Some(PolicyVerdict::Lockout);
             ev.trigger_source = Some("watchdog_locked_down".to_string());
             state.record_audit(ev);
+            state.metrics.record_signal_mismatch(SignalClass::Watchdog);
+            state.metrics.record_unlock(
+                ServerUnlockVerdict::Lockout,
+                started.elapsed(),
+                Some(client_uuid),
+            );
             return deny_decision(ReasonCode::DeadmanLockdown, vec![], None);
         }
         WatchdogUnlockCheck::UnreachableFailClosed => {
@@ -467,6 +509,12 @@ async fn process_attestation_submit(
             ev.verdict = Some(PolicyVerdict::SoftFail);
             ev.trigger_source = Some("watchdog_unreachable_fail_closed".to_string());
             state.record_audit(ev);
+            state.metrics.record_signal_mismatch(SignalClass::Watchdog);
+            state.metrics.record_unlock(
+                ServerUnlockVerdict::SoftFail,
+                started.elapsed(),
+                Some(client_uuid),
+            );
             return deny_decision(ReasonCode::PolicyMissingSignal, vec![], None);
         }
     }
@@ -500,6 +548,18 @@ async fn process_attestation_submit(
     };
 
     let eval = evaluate_policy(&client, &policy, &submit.attestation_bundle, &ctx);
+
+    // Record bounded per-signal-class mismatch telemetry (`FR-054`, `data-model.md` §2.1).
+    for sr in &eval.signal_results {
+        if matches!(
+            sr.status,
+            SignalStatus::Mismatch | SignalStatus::Missing | SignalStatus::HostileMatch
+        ) {
+            state
+                .metrics
+                .record_signal_mismatch(SignalClass::from(sr.signal_key));
+        }
+    }
 
     if eval.cleared_cooldown {
         client.status = if policy.duress_config.effective_mode()
@@ -559,6 +619,11 @@ async fn process_attestation_submit(
             ev.signal_results = eval.signal_results;
             ev.quorum_results = eval.quorum_results;
             state.record_audit(ev);
+            state.metrics.record_unlock(
+                ServerUnlockVerdict::Allow,
+                started.elapsed(),
+                Some(client_uuid),
+            );
 
             UnlockDecision {
                 decision: DecisionKind::Allow,
@@ -632,6 +697,15 @@ async fn process_attestation_submit(
             ev.signal_results = eval.signal_results;
             ev.quorum_results = eval.quorum_results;
             state.record_audit(ev);
+            let metric_verdict = match final_verdict {
+                PolicyVerdict::Allow => ServerUnlockVerdict::Allow,
+                PolicyVerdict::SoftFail => ServerUnlockVerdict::SoftFail,
+                PolicyVerdict::Lockout => ServerUnlockVerdict::Lockout,
+                PolicyVerdict::Duress => ServerUnlockVerdict::Duress,
+            };
+            state
+                .metrics
+                .record_unlock(metric_verdict, started.elapsed(), Some(client_uuid));
 
             let retry = if final_verdict == PolicyVerdict::Lockout {
                 None
@@ -661,6 +735,11 @@ async fn process_attestation_submit(
                 ev.signal_results = eval.signal_results;
                 ev.quorum_results = eval.quorum_results;
                 state.record_audit(ev);
+                state.metrics.record_unlock(
+                    ServerUnlockVerdict::Lockout,
+                    started.elapsed(),
+                    Some(client_uuid),
+                );
                 return deny_decision(reason, vec![], None);
             }
 
@@ -675,7 +754,14 @@ async fn process_attestation_submit(
                 epoch,
             ) {
                 Ok(t) => t,
-                Err(_) => return deny_decision(ReasonCode::AuthFailed, vec![], None),
+                Err(_) => {
+                    state.metrics.record_unlock(
+                        ServerUnlockVerdict::Error,
+                        started.elapsed(),
+                        Some(client_uuid),
+                    );
+                    return deny_decision(ReasonCode::AuthFailed, vec![], None);
+                }
             };
 
             let mut ev = AuditEvent::new(
@@ -691,6 +777,12 @@ async fn process_attestation_submit(
             ev.quorum_results = eval.quorum_results;
             ev.duress_action = Some(action);
             state.record_audit(ev);
+            state.metrics.record_duress_directive(action);
+            state.metrics.record_unlock(
+                ServerUnlockVerdict::Duress,
+                started.elapsed(),
+                Some(client_uuid),
+            );
 
             UnlockDecision {
                 decision: DecisionKind::Duress,

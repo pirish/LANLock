@@ -10,12 +10,13 @@ use std::{
 use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 use ipnet::IpNet;
-use lanlock_core::model::PanicScope;
+use lanlock_core::{metrics::MetricsListenerConfig, model::PanicScope};
 use lanlock_watchdog::{
     engine::{
         activate_maintenance, cancel_maintenance, reset_and_rearm, spawn_watchdog_engine_loop,
     },
     init_watchdog_dir, load_watchdog_runtime,
+    metrics::spawn_watchdog_metrics_listener,
     model::{
         AlertWebhookFormat, AlertWebhookRecord, DeadManTargetKind, DeadManTargetRecord,
         MonitoredServerRecord, WatchdogState,
@@ -101,6 +102,18 @@ enum WatchdogCommand {
         /// Enable optional remote admin endpoints authenticated by the independent Watchdog admin token.
         #[arg(long, default_value_t = false)]
         enable_remote_admin: bool,
+        /// Optional dedicated HTTP/HTTPS bind address for Prometheus `/metrics` (disabled by default; `FR-057`).
+        #[arg(long, env = "LANLOCK_METRICS_BIND")]
+        metrics_bind: Option<SocketAddr>,
+        /// Optional env var name holding a static Bearer token required on `/metrics`.
+        #[arg(long)]
+        metrics_auth_token_env: Option<String>,
+        /// Optional PEM certificate path for native rustls TLS on the dedicated metrics listener.
+        #[arg(long, env = "LANLOCK_METRICS_TLS_CERT")]
+        metrics_tls_cert: Option<PathBuf>,
+        /// Optional PEM private key path for native rustls TLS on the dedicated metrics listener.
+        #[arg(long, env = "LANLOCK_METRICS_TLS_KEY")]
+        metrics_tls_key: Option<PathBuf>,
     },
     /// Show Watchdog monitored server states and target delivery statuses (local or remote).
     Status {
@@ -740,6 +753,10 @@ async fn main() -> ExitCode {
             tls_cert,
             tls_key,
             enable_remote_admin,
+            metrics_bind,
+            metrics_auth_token_env,
+            metrics_tls_cert,
+            metrics_tls_key,
         } => {
             let state =
                 match load_watchdog_runtime(&data_dir, Arc::new(TableAsnResolver::default())) {
@@ -750,12 +767,48 @@ async fn main() -> ExitCode {
                     }
                 };
             let _engine_h = spawn_watchdog_engine_loop(Arc::clone(&state), Duration::from_secs(1));
+
+            let metrics_handle = if let Some(m_bind) = metrics_bind {
+                let mcfg = match MetricsListenerConfig::from_cli_args(
+                    m_bind,
+                    metrics_auth_token_env.as_deref(),
+                    metrics_tls_cert.as_deref(),
+                    metrics_tls_key.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("lanlock-watchdog run: invalid metrics configuration: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let is_tls = mcfg.is_tls();
+                match spawn_watchdog_metrics_listener(mcfg, Arc::clone(&state)).await {
+                    Ok((m_addr, mh)) => {
+                        tracing::info!(
+                            metrics_addr = %m_addr,
+                            tls = is_tls,
+                            "lanlock-watchdog Prometheus metrics listener active"
+                        );
+                        Some(mh)
+                    }
+                    Err(e) => {
+                        eprintln!("lanlock-watchdog failed to bind metrics listener {m_bind}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                None
+            };
+
             let res = match (tls_cert, tls_key) {
                 (Some(cert_p), Some(key_p)) => {
                     let cert = match std::fs::read(&cert_p) {
                         Ok(b) => b,
                         Err(e) => {
                             eprintln!("failed reading TLS cert: {e}");
+                            if let Some(mh) = metrics_handle {
+                                mh.abort();
+                            }
                             return ExitCode::FAILURE;
                         }
                     };
@@ -763,6 +816,9 @@ async fn main() -> ExitCode {
                         Ok(b) => b,
                         Err(e) => {
                             eprintln!("failed reading TLS key: {e}");
+                            if let Some(mh) = metrics_handle {
+                                mh.abort();
+                            }
                             return ExitCode::FAILURE;
                         }
                     };
@@ -776,10 +832,16 @@ async fn main() -> ExitCode {
                         "lanlock-watchdog listening on {addr} (remote_admin={enable_remote_admin})"
                     );
                     let _ = handle.await;
+                    if let Some(mh) = metrics_handle {
+                        mh.abort();
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
                     eprintln!("lanlock-watchdog failed to bind: {e}");
+                    if let Some(mh) = metrics_handle {
+                        mh.abort();
+                    }
                     ExitCode::FAILURE
                 }
             }

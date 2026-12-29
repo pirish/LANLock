@@ -5,6 +5,7 @@ pub mod backup;
 pub mod esp32;
 pub mod health;
 pub mod management;
+pub mod metrics;
 pub mod relay;
 pub mod session;
 pub mod watchdog_client;
@@ -36,6 +37,7 @@ use zeroize::Zeroizing;
 use crate::{
     appliance::AppliancePaths,
     auth::{LoginThrottleState, WebSessionStore},
+    metrics::ServerMetrics,
     watchdog_client::WatchdogClientTracker,
 };
 
@@ -74,6 +76,8 @@ pub struct ServerRuntimeState {
     pub pending_web_init_token: Mutex<Option<Zeroizing<String>>>,
     /// Optional Watchdog pairing, heartbeat client, and read-only Web UI telemetry (`FR-036`, `FR-044`).
     pub watchdog: Arc<WatchdogClientTracker>,
+    /// Bounded-cardinality Prometheus metrics registry (`FR-053`, `FR-054`).
+    pub metrics: Arc<ServerMetrics>,
 }
 
 impl ServerRuntimeState {
@@ -118,6 +122,7 @@ impl ServerRuntimeState {
             data_paths: None,
             pending_web_init_token: Mutex::new(None),
             watchdog: Arc::new(WatchdogClientTracker::new()),
+            metrics: Arc::new(ServerMetrics::new()),
         }
     }
 
@@ -136,6 +141,14 @@ impl ServerRuntimeState {
         self.data_paths = Some(paths);
         self.pending_web_init_token = Mutex::new(pending_web_init_token);
         self
+    }
+
+    /// Returns `true` when the server is waiting for first-run `--allow-web-init` setup completion.
+    pub fn is_uninitialized(&self) -> bool {
+        self.pending_web_init_token
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
     }
 
     pub fn server_id(&self) -> String {

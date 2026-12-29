@@ -8,6 +8,7 @@ pub mod collectors;
 pub mod config;
 pub mod keyprotect;
 pub mod luks;
+pub mod metrics;
 pub mod model;
 pub mod policy;
 pub mod ratelimit;

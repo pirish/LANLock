@@ -90,3 +90,28 @@ pub async fn probe_all_beacons(
     }
     out
 }
+
+/// Spawn a non-blocking background loop that probes registered off-site beacons on startup and
+/// periodically thereafter, populating `ServerMetrics::beacon_health_cache` so `/metrics` scrapes
+/// never perform outbound network I/O (`FR-054`, `FR-059`).
+pub fn spawn_beacon_health_probe_loop(
+    state: std::sync::Arc<crate::ServerRuntimeState>,
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let probe_timeout = Duration::from_secs(5);
+        let period = interval.max(Duration::from_secs(5));
+        loop {
+            if let Ok(relays) = state.store.list_beacon_relays() {
+                if !relays.is_empty() {
+                    let results =
+                        probe_all_beacons(&state.http_client, &relays, probe_timeout).await;
+                    state.metrics.update_beacon_health(results);
+                } else {
+                    state.metrics.update_beacon_health(Vec::new());
+                }
+            }
+            tokio::time::sleep(period).await;
+        }
+    })
+}

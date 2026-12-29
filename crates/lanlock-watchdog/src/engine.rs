@@ -174,12 +174,16 @@ pub async fn process_pending_deliveries(state: &Arc<WatchdogRuntimeState>, elaps
             .await
             {
                 Ok(out) => {
+                    st.metrics
+                        .record_target_delivery_attempt(&target.kind, true);
                     updated.status = DeliveryStatus::Synced;
                     updated.verified_readback = out.verified_readback;
                     updated.last_error = None;
                     updated.next_retry_after_secs = 0;
                 }
                 Err(err) => {
+                    st.metrics
+                        .record_target_delivery_attempt(&target.kind, false);
                     updated.status = DeliveryStatus::PendingRetry;
                     updated.verified_readback = false;
                     updated.last_error = Some(err.clone());
@@ -204,9 +208,14 @@ pub async fn process_pending_deliveries(state: &Arc<WatchdogRuntimeState>, elaps
                                 target.name, updated.attempt_count, err
                             ),
                         };
-                        let _ =
+                        let (ok_cnt, errs) =
                             dispatch_alerts(&st.http_client, &st.storage_key, &alerts, &payload)
                                 .await;
+                        st.metrics.record_alert_dispatch(
+                            AlertEventKind::DeliveryFailure,
+                            ok_cnt,
+                            errs.len(),
+                        );
                     }
                 }
             }
@@ -398,7 +407,11 @@ pub async fn tick_once(state: &Arc<WatchdogRuntimeState>) {
     if !alerts_to_send.is_empty() {
         let webhooks = state.store.list_alerts().unwrap_or_default();
         for a in alerts_to_send {
-            let _ = dispatch_alerts(&state.http_client, &state.storage_key, &webhooks, &a).await;
+            let (ok_cnt, errs) =
+                dispatch_alerts(&state.http_client, &state.storage_key, &webhooks, &a).await;
+            state
+                .metrics
+                .record_alert_dispatch(a.event, ok_cnt, errs.len());
         }
     }
 

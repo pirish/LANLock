@@ -47,6 +47,7 @@ use crate::{
         ClientBaselinePatch, IssueTokenRequest, LocalManagementService, ManagementError,
         PanicActionRequest, ServerManagementService, UpsertBeaconRequest,
     },
+    metrics::{livez_handler, readyz_handler, ServerAuthSurface, ServerBackupOp},
     ServerRuntimeState,
 };
 
@@ -173,6 +174,9 @@ fn require_auth(
     );
     ev.trigger_source = Some(format!("webui_unauth:{route_desc}"));
     state.record_audit(ev);
+    state
+        .metrics
+        .record_admin_auth_failure(ServerAuthSurface::WebUi);
 
     let wants_json = headers
         .get(header::ACCEPT)
@@ -395,6 +399,9 @@ async fn login_post(
         );
         ev.trigger_source = Some(format!("webui_login_locked:{rem}s"));
         state.record_audit(ev);
+        state
+            .metrics
+            .record_admin_auth_failure(ServerAuthSurface::WebUi);
         return (
             StatusCode::TOO_MANY_REQUESTS,
             format!("too many failed logins; locked out for {rem}s"),
@@ -439,6 +446,9 @@ async fn login_post(
             "webui_login_bad_credentials".to_string()
         });
         state.record_audit(ev);
+        state
+            .metrics
+            .record_admin_auth_failure(ServerAuthSurface::WebUi);
 
         if let Some(secs) = locked_ip.or(locked_acct) {
             return (
@@ -1473,6 +1483,7 @@ async fn beacons_get(State(state): State<Arc<ServerRuntimeState>>, headers: Head
     };
     let relays = state.store.list_beacon_relays().unwrap_or_default();
     let health = probe_all_beacons(&state.http_client, &relays, Duration::from_secs(2)).await;
+    state.metrics.update_beacon_health(health.clone());
     let mut rows = String::new();
     for h in &health {
         let badge = if h.reachable {
@@ -1831,8 +1842,16 @@ async fn backup_export_post(
         &tls_key,
         &form.passphrase,
     ) {
-        Ok(b) => b,
-        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Ok(b) => {
+            state.metrics.record_backup_op(ServerBackupOp::Export, true);
+            b
+        }
+        Err(e) => {
+            state
+                .metrics
+                .record_backup_op(ServerBackupOp::Export, false);
+            return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+        }
     };
     let mut ev = AuditEvent::new(
         AuditComponent::LanLockServer,
@@ -1892,6 +1911,7 @@ async fn backup_verify_post(
     let bytes = decode_archive_input(&form.archive_data);
     match verify_encrypted_backup_bytes(&bytes, &form.passphrase) {
         Ok(s) => {
+            state.metrics.record_backup_op(ServerBackupOp::Verify, true);
             let body = format!(
                 r#"<div class="card">
   <h1>Backup Verified OK (Dry-Run)</h1>
@@ -1906,7 +1926,12 @@ async fn backup_verify_post(
             );
             render_page("Backup Verified", Some(&sess), &body).into_response()
         }
-        Err(e) => (StatusCode::BAD_REQUEST, format!("verification failed: {e}")).into_response(),
+        Err(e) => {
+            state
+                .metrics
+                .record_backup_op(ServerBackupOp::Verify, false);
+            (StatusCode::BAD_REQUEST, format!("verification failed: {e}")).into_response()
+        }
     }
 }
 
@@ -1936,7 +1961,10 @@ async fn backup_restore_post(
         match decrypt_and_validate_backup(&bytes, &form.passphrase) {
             Ok(v) => v,
             Err(e) => {
-                return (StatusCode::BAD_REQUEST, format!("restore rejected: {e}")).into_response()
+                state
+                    .metrics
+                    .record_backup_op(ServerBackupOp::Restore, false);
+                return (StatusCode::BAD_REQUEST, format!("restore rejected: {e}")).into_response();
             }
         };
 
@@ -2003,6 +2031,9 @@ async fn backup_restore_post(
     );
     ev.trigger_source = Some(format!("webui_backup_restore:{}", sess.username));
     state.record_audit(ev);
+    state
+        .metrics
+        .record_backup_op(ServerBackupOp::Restore, true);
 
     if admin_changed {
         Redirect::to("/login").into_response()
@@ -2339,6 +2370,9 @@ fn require_mgmt_bearer(
     );
     ev.trigger_source = Some("mgmt_api_unauthorized".to_string());
     state.record_audit(ev);
+    state
+        .metrics
+        .record_admin_auth_failure(ServerAuthSurface::WebUi);
     Err(mgmt_err_response(ManagementError::Unauthorized(
         "invalid or expired session token".to_string(),
     )))
@@ -2750,6 +2784,8 @@ async fn mgmt_panic_clear_post(
 
 pub fn build_webui_router(state: Arc<ServerRuntimeState>) -> Router {
     Router::new()
+        .route("/livez", get(livez_handler))
+        .route("/readyz", get(readyz_handler))
         .route("/assets/style.css", get(css_handler))
         .route("/setup", get(setup_get).post(setup_post))
         .route("/login", get(login_get).post(login_post))
