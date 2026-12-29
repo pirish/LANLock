@@ -44,9 +44,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install Ruff
-        uses: astral-sh/setup-ruff@v3
-        with:
-          version: "0.15.9"
+        run: python3 -m pip install --quiet ruff==0.15.9
 
       - name: Python Ruff lint & format check
         run: |
