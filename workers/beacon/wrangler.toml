@@ -1,0 +1,28 @@
+# LAN Lock Off-Site Beacon — Cloudflare Workers deployment configuration (`FR-062`, `FR-068`).
+# Zero secrets are stored here. Provision secrets via `wrangler secret put`:
+#   - LANLOCK_BEACON_KEY_HEX
+#   - LANLOCK_BEACON_STORAGE_KEY_HEX
+#   - LANLOCK_BEACON_ADMIN_TOKEN
+#   - LANLOCK_METRICS_TOKEN (required whenever METRICS_ENABLED = "true")
+
+name = "lanlock-beacon"
+main = "src/index.mjs"
+compatibility_date = "2025-01-01"
+
+[vars]
+BEACON_ID = "cf-beacon-1"
+METRICS_ENABLED = "false"
+AUDIT_MAX_ENTRIES = "2000"
+
+[[rules]]
+type = "CompiledWasm"
+globs = ["**/*.wasm"]
+fallthrough = true
+
+[[durable_objects.bindings]]
+name = "LANLOCK_BEACON"
+class_name = "LanLockBeaconDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LanLockBeaconDO"]

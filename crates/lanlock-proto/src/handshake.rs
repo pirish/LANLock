@@ -1,7 +1,6 @@
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::{collections::HashMap, time::Instant};
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 
@@ -39,6 +38,26 @@ impl SessionCipher {
         }
     }
 
+    /// Reconstruct a `SessionCipher` from persisted directional keys and sequence numbers.
+    pub fn from_parts(tx_key: Secret32, rx_key: Secret32, tx_seq: u64, rx_seq: u64) -> Self {
+        Self {
+            tx_key,
+            rx_key,
+            tx_seq,
+            rx_seq,
+        }
+    }
+
+    /// Export directional keys and sequence numbers for encrypted durable-object persistence.
+    pub fn export_parts(&self) -> ([u8; 32], [u8; 32], u64, u64) {
+        (
+            *self.tx_key.as_bytes(),
+            *self.rx_key.as_bytes(),
+            self.tx_seq,
+            self.rx_seq,
+        )
+    }
+
     pub fn seal_frame(
         &mut self,
         msg_type: MsgType,
@@ -64,11 +83,13 @@ impl SessionCipher {
 }
 
 /// Monotonic-clock single-use challenge cache (immune to cold-boot RTC wall-clock loss).
+#[cfg(not(target_arch = "wasm32"))]
 pub struct ChallengeCache<T> {
     ttl: Duration,
     entries: HashMap<[u8; 32], (Instant, T)>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<T> ChallengeCache<T> {
     pub fn new(ttl: Duration) -> Self {
         Self {

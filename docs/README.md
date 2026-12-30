@@ -4,6 +4,7 @@ Operational guides, architecture references, and runbooks for **LAN Lock** — u
 
 ## Guides
 
+- **[Cloudflare Workers Deployment Guide (Off-Site Beacon & Watchdog)](./cloudflare-workers.md)**: Deploy `lanlock-beacon` and `lanlock-watchdog` as separate Rust WASM Cloudflare Workers with SQLite Durable Objects (`new_sqlite_classes`), scoped Beacon admin tokens, `lanlock-watchdog --remote-url` provisioning, blast-radius guidance, and mandatory-Bearer `/metrics`.
 - **[Prometheus Metrics & Service Monitoring Guide](./monitoring-prometheus.md)**: Dedicated opt-in `/metrics` listeners (`lanlock-server`, `lanlock-beacon`, `lanlock-watchdog`), `/livez` + `/readyz` probes, Bearer/TLS hardening, Kubernetes `ServiceMonitor` & `PrometheusRule` integration, metric catalog, and starter alerting rules.
 - **[Container Images & Kubernetes Helm Charts Guide](./containers-and-helm.md)**: Multi-arch GHCR Docker images (`lanlock-server`, `lanlock-beacon`, `lanlock-watchdog`) and hardened Kubernetes Helm charts (`charts/`) with off-site separation, PVC persistence, and OCI publishing.
 - **[ESP32 / MicroPython Companion Server Guide](./esp32-companion.md)**: Sub-watt MicroPython `CORE_UNLOCK_V1` server companion, encrypted `LANLOCK_ESP32_V1` bundle export/migration, USB/serial provisioning, and ESP32 Flash Encryption / Secure Boot v2 hardening.
@@ -25,6 +26,7 @@ Operational guides, architecture references, and runbooks for **LAN Lock** — u
 - [Feature 006 — Lock-Server Verification Watchdog & Automated Dead-Man Switch](../specs/006-watchdog-dead-man-switch/spec.md)
 - [Feature 007 — Post-v1 Ecosystem Expansion (ESP32 Companion, Server TUI, Debian/Arch Clients, Clevis & `systemd-cryptsetup`)](../specs/007-post-v1-ecosystem-expansion/spec.md)
 - [Feature 008 — Prometheus Metrics & Service Monitoring](../specs/008-prometheus-metrics-monitoring/spec.md)
+- [Feature 009 — Cloudflare Workers Deployment (Off-Site Beacon & Watchdog)](../specs/009-cloudflare-workers-deployment/spec.md)
 
 ## Development & Pre-Commit Checks
 

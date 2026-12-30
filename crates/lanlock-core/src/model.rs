@@ -355,7 +355,7 @@ fn default_soft_fail_dedup_window_secs() -> u32 {
 impl Default for AttestationPolicy {
     fn default() -> Self {
         Self {
-            policy_id: Uuid::new_v4(),
+            policy_id: crate::new_uuid_v4(),
             name: "default".to_string(),
             signal_rules: Vec::new(),
             group_quorums: Vec::new(),

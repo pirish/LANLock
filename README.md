@@ -59,6 +59,7 @@ LAN Lock eliminates single-premises seizure failure through four core guarantees
 | **RHEL Anaconda Plugin** | [`anaconda/`](anaconda), [`deploy/anaconda/`](deploy/anaconda) | Modular D-Bus Anaconda installer addon (GUI/TUI spokes + Kickstart `%addon`) for day-zero enrollment and `LANLOCKBG2` asymmetric HTTPS break-glass escrow. |
 | **Host Framework Adapters** | [`adapters/clevis/`](adapters/clevis), [`adapters/systemd-cryptsetup/`](adapters/systemd-cryptsetup) | Optional Clevis `lanlock` pin (composable in SSS `tpm2` + `lanlock` policies) and C99 `libcryptsetup-token-lanlock.so` LUKS2 token plugin. |
 | **Containers & Helm Charts** | [`Dockerfile`](Dockerfile), [`charts/`](charts) | Multi-arch (`amd64`/`arm64`) GHCR images and hardened Kubernetes Helm v3 charts for `lanlock-server`, `lanlock-beacon`, and `lanlock-watchdog`. |
+| **Cloudflare Workers** | [`workers/`](workers), [`crates/lanlock-workers-core`](crates/lanlock-workers-core) | Independently deployable Cloudflare Workers (`lanlock-beacon` and `lanlock-watchdog`) compiled to Rust WASM with SQLite Durable Objects (`new_sqlite_classes`). |
 
 ---
 
@@ -67,6 +68,7 @@ LAN Lock eliminates single-premises seizure failure through four core guarantees
 Start with the full documentation index at **[docs/README.md](docs/README.md)** or jump directly to a guide:
 
 ### Operational Guides
+- **[Cloudflare Workers Deployment (Beacon & Watchdog)](docs/cloudflare-workers.md)** — Serverless Rust WASM + SQLite Durable Object deployments for `lanlock-beacon` and `lanlock-watchdog`, scoped tokens, remote Watchdog CLI provisioning, blast-radius guidance, and Bearer-protected `/metrics`.
 - **[Prometheus Metrics & Service Monitoring](docs/monitoring-prometheus.md)** — Dedicated opt-in `/metrics` listeners, `/livez` + `/readyz` health probes, Kubernetes `ServiceMonitor`/`PrometheusRule` integration, metric catalog, and starter alerting rules.
 - **[Container Images & Kubernetes Helm Charts](docs/containers-and-helm.md)** — Multi-arch GHCR Docker images (`lanlock-server`, `lanlock-beacon`, `lanlock-watchdog`) and Kubernetes Helm v3 deployments.
 - **[Server Appliance (Pi Zero), Management Web UI & Encrypted Backup](docs/server-appliance-and-webui.md)** — Pi Zero setup, TLS/TOTP hardening, local admin recovery, and `< 5 minute` `.llbak` migration.
@@ -87,6 +89,7 @@ Start with the full documentation index at **[docs/README.md](docs/README.md)** 
 - [006 — Lock-Server Verification Watchdog & Automated Dead-Man Switch](specs/006-watchdog-dead-man-switch/spec.md)
 - [007 — Post-v1 Ecosystem Expansion (ESP32, Server TUI, Debian/Arch, Clevis & `systemd-cryptsetup`)](specs/007-post-v1-ecosystem-expansion/spec.md)
 - [008 — Prometheus Metrics & Service Monitoring](specs/008-prometheus-metrics-monitoring/spec.md)
+- [009 — Cloudflare Workers Deployment (Off-Site Beacon & Watchdog)](specs/009-cloudflare-workers-deployment/spec.md)
 
 ---
 

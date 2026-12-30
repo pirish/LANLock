@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "lanlock-workers-wasm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.86"
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+lanlock-workers-core = { path = "../lanlock-workers-core" }
+getrandom = { version = "0.2", features = ["custom"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"

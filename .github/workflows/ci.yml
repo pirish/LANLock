@@ -67,7 +67,8 @@ jobs:
             mkinitcpio/install/sd-lanlock \
             adapters/clevis/clevis-encrypt-lanlock \
             adapters/clevis/clevis-decrypt-lanlock \
-            adapters/clevis/clevis-luks-lanlock-setup.sh
+            adapters/clevis/clevis-luks-lanlock-setup.sh \
+            workers/scripts/build-workers.sh
           bash -n \
             dracut/90lanlock/module-setup.sh \
             deploy/pi-zero/install-pi-zero.sh \
@@ -75,7 +76,8 @@ jobs:
             esp32/flash_and_provision.sh \
             mkinitcpio/install/lanlock \
             mkinitcpio/install/sd-lanlock \
-            adapters/clevis/clevis-luks-lanlock-setup.sh
+            adapters/clevis/clevis-luks-lanlock-setup.sh \
+            workers/scripts/build-workers.sh
           for s in \
             initramfs-tools/hooks/lanlock \
             initramfs-tools/scripts/init-premount/lanlock-net \
@@ -254,3 +256,41 @@ jobs:
           target: lanlock-watchdog
           push: false
           cache-from: type=gha,scope=docker-lanlock
+
+  test-cloudflare-workers:
+    name: Cloudflare Workers (wasm32 + Miniflare Smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (wasm32-unknown-unknown, clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm32-workers
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Verify lanlock-core compiles cleanly for wasm32 (--no-default-features)
+        run: cargo check -p lanlock-core --no-default-features --target wasm32-unknown-unknown
+
+      - name: Clippy check lanlock-workers-wasm (wasm32, -D warnings)
+        run: cargo clippy --manifest-path crates/lanlock-workers-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Build release WASM binaries for Beacon & Watchdog Workers
+        run: ./workers/scripts/build-workers.sh
+
+      - name: Install Wrangler locally for Miniflare smoke test
+        run: npm --prefix workers/beacon install --no-package-lock --no-audit --no-fund
+
+      - name: Run local Wrangler/Miniflare smoke tests (Beacon & Watchdog)
+        run: node workers/scripts/smoke-test-workers.mjs

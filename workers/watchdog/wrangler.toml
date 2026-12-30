@@ -1,0 +1,29 @@
+# LAN Lock Verification Watchdog — Cloudflare Workers deployment configuration (`FR-064`–`FR-068`).
+# Zero secrets are stored here. Provision secrets via `wrangler secret put`:
+#   - LANLOCK_WATCHDOG_KEY_HEX
+#   - LANLOCK_WATCHDOG_STORAGE_KEY_HEX
+#   - LANLOCK_WATCHDOG_ADMIN_TOKEN
+#   - LANLOCK_METRICS_TOKEN (required whenever METRICS_ENABLED = "true")
+
+name = "lanlock-watchdog"
+main = "src/index.mjs"
+compatibility_date = "2025-01-01"
+
+[vars]
+WATCHDOG_ID = "cf-watchdog-1"
+METRICS_ENABLED = "false"
+TEST_MODE = "false"
+AUDIT_MAX_ENTRIES = "2000"
+
+[[rules]]
+type = "CompiledWasm"
+globs = ["**/*.wasm"]
+fallthrough = true
+
+[[durable_objects.bindings]]
+name = "LANLOCK_WATCHDOG"
+class_name = "LanLockWatchdogDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LanLockWatchdogDO"]

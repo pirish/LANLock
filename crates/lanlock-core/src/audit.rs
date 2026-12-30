@@ -1,11 +1,12 @@
+use std::sync::{Arc, Mutex};
+#[cfg(feature = "native")]
 use std::{
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
 };
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -142,6 +143,7 @@ struct CanonicalAuditBody<'a> {
 }
 
 impl AuditEvent {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(
         component: AuditComponent,
         client_id: Option<Uuid>,
@@ -149,7 +151,26 @@ impl AuditEvent {
         reason_code: u16,
         monotonic_ms: u64,
     ) -> Self {
-        let now = Utc::now();
+        Self::new_at(
+            component,
+            client_id,
+            outcome,
+            reason_code,
+            monotonic_ms,
+            Utc::now(),
+        )
+    }
+
+    /// Deterministic constructor using an explicitly provided UTC timestamp (required on `wasm32`
+    /// where `Utc::now()` is unavailable and useful for deterministic tests).
+    pub fn new_at(
+        component: AuditComponent,
+        client_id: Option<Uuid>,
+        outcome: AuditOutcome,
+        reason_code: u16,
+        monotonic_ms: u64,
+        now: DateTime<Utc>,
+    ) -> Self {
         // Treat wall-clock years < 2024 as unsynced RTC (e.g., cold-booted Pi Zero at 1970).
         let clock_synced = now.format("%Y").to_string().parse::<i32>().unwrap_or(1970) >= 2024;
         Self {
@@ -157,7 +178,7 @@ impl AuditEvent {
             prev_hash_hex: genesis_hash_hex(),
             entry_hash_hex: String::new(),
             node_signature_hex: None,
-            event_id: Uuid::new_v4(),
+            event_id: crate::new_uuid_v4(),
             recorded_at_utc: now.to_rfc3339(),
             clock_synced,
             monotonic_ms,
@@ -272,10 +293,21 @@ impl AuditCheckpoint {
 }
 
 /// Sign an `AuditCheckpoint` anchoring the last pruned entry's sequence and hash (`FR-031`).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn sign_audit_checkpoint(
     signing_key: &SigningKey,
     pruned_through_seq: u64,
     anchor_hash_hex: &str,
+) -> Result<AuditCheckpoint, AuditChainError> {
+    sign_audit_checkpoint_at(signing_key, pruned_through_seq, anchor_hash_hex, Utc::now())
+}
+
+/// Deterministic `AuditCheckpoint` signer using an explicitly provided UTC timestamp (`wasm32`-safe).
+pub fn sign_audit_checkpoint_at(
+    signing_key: &SigningKey,
+    pruned_through_seq: u64,
+    anchor_hash_hex: &str,
+    now: DateTime<Utc>,
 ) -> Result<AuditCheckpoint, AuditChainError> {
     let raw = hex::decode(anchor_hash_hex.trim())
         .map_err(|_| AuditChainError::InvalidCheckpointSignature)?;
@@ -287,7 +319,7 @@ pub fn sign_audit_checkpoint(
     Ok(AuditCheckpoint {
         pruned_through_seq,
         anchor_hash_hex: anchor_hash_hex.to_string(),
-        pruned_at_utc: Utc::now().to_rfc3339(),
+        pruned_at_utc: now.to_rfc3339(),
         node_signature_hex: hex::encode(sig.to_bytes()),
     })
 }
@@ -450,11 +482,13 @@ impl AuditSink for MemoryAuditSink {
     }
 }
 
+#[cfg(feature = "native")]
 pub struct JsonlFileAuditSink {
     path: PathBuf,
     lock: Mutex<()>,
 }
 
+#[cfg(feature = "native")]
 impl JsonlFileAuditSink {
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
@@ -464,6 +498,7 @@ impl JsonlFileAuditSink {
     }
 }
 
+#[cfg(feature = "native")]
 impl AuditSink for JsonlFileAuditSink {
     fn record(&self, event: AuditEvent) {
         let _guard = self.lock.lock().expect("audit file lock poisoned");

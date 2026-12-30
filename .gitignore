@@ -44,3 +44,8 @@ Thumbs.db
 !initramfs-tools/lib/
 !initramfs-tools/lib/lanlock-keyscript
 !deploy/anaconda/*.spec
+
+# Cloudflare Workers local build/dev artifacts
+workers/*/node_modules/
+workers/*/.wrangler/
+workers/*/src/lanlock_workers_wasm.wasm

@@ -1,0 +1,15 @@
+{
+  "name": "lanlock-watchdog-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "LAN Lock Verification Watchdog & Dead-Man Switch on Cloudflare Workers + SQLite Durable Objects",
+  "scripts": {
+    "build": "bash ../scripts/build-workers.sh",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.14.0"
+  }
+}

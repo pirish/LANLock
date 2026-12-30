@@ -1,4 +1,6 @@
-use std::{collections::HashMap, path::Path, sync::Mutex};
+#[cfg(feature = "native")]
+use std::path::Path;
+use std::{collections::HashMap, sync::Mutex};
 
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
@@ -6,22 +8,26 @@ use chacha20poly1305::{
 };
 use lanlock_proto::crypto::Secret32;
 use rand_core::{OsRng, RngCore};
+#[cfg(feature = "native")]
 use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+#[cfg(feature = "native")]
 use crate::{
     appliance::ApplianceMetaRecord,
-    audit::{AuditCheckpoint, AuditEvent},
-    model::{
-        AttestationPolicy, BeaconClientRecord, ClientIdentity, LocalSecretShare, PanicStateRecord,
-        RegisteredBeaconRelay, RemoteBeaconShare,
-    },
+    audit::AuditCheckpoint,
+    model::{AttestationPolicy, ClientIdentity, LocalSecretShare, RegisteredBeaconRelay},
+};
+use crate::{
+    audit::AuditEvent,
+    model::{BeaconClientRecord, PanicStateRecord, RemoteBeaconShare},
 };
 
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[cfg(feature = "native")]
     #[error("database error: {0}")]
     Db(#[from] rusqlite::Error),
     #[error("serialization error: {0}")]
@@ -89,6 +95,7 @@ pub fn decrypt_share_at_rest(
 }
 
 /// Complete snapshot of durable server tables used for atomic backup restore (`FR-027`, `FR-028`).
+#[cfg(feature = "native")]
 #[derive(Debug, Clone, Default)]
 pub struct ServerStateSnapshot {
     pub appliance_meta: Option<ApplianceMetaRecord>,
@@ -103,6 +110,7 @@ pub struct ServerStateSnapshot {
 
 // ---------- Server StateStore ----------
 
+#[cfg(feature = "native")]
 pub trait ServerStore: Send + Sync {
     fn upsert_policy(&self, policy: AttestationPolicy) -> Result<(), StoreError>;
     fn get_policy(&self, policy_id: &Uuid) -> Result<Option<AttestationPolicy>, StoreError>;
@@ -174,6 +182,7 @@ pub fn active_panic_for_client(
     matched
 }
 
+#[cfg(feature = "native")]
 #[derive(Default)]
 struct InMemoryServerInner {
     appliance_meta: Option<ApplianceMetaRecord>,
@@ -186,11 +195,13 @@ struct InMemoryServerInner {
     audits: Vec<AuditEvent>,
 }
 
+#[cfg(feature = "native")]
 #[derive(Default)]
 pub struct InMemoryServerStore {
     inner: Mutex<InMemoryServerInner>,
 }
 
+#[cfg(feature = "native")]
 impl InMemoryServerStore {
     pub fn new() -> Self {
         Self::default()
@@ -201,6 +212,7 @@ impl InMemoryServerStore {
     }
 }
 
+#[cfg(feature = "native")]
 impl ServerStore for InMemoryServerStore {
     fn upsert_policy(&self, policy: AttestationPolicy) -> Result<(), StoreError> {
         self.inner
@@ -407,10 +419,12 @@ impl ServerStore for InMemoryServerStore {
     }
 }
 
+#[cfg(feature = "native")]
 pub struct SqliteServerStore {
     conn: Mutex<Connection>,
 }
 
+#[cfg(feature = "native")]
 impl SqliteServerStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path_ref = path.as_ref();
@@ -466,6 +480,7 @@ impl SqliteServerStore {
     }
 }
 
+#[cfg(feature = "native")]
 impl ServerStore for SqliteServerStore {
     fn upsert_policy(&self, policy: AttestationPolicy) -> Result<(), StoreError> {
         let json = serde_json::to_string(&policy)?;
@@ -988,10 +1003,12 @@ impl BeaconStore for InMemoryBeaconStore {
     }
 }
 
+#[cfg(feature = "native")]
 pub struct SqliteBeaconStore {
     conn: Mutex<Connection>,
 }
 
+#[cfg(feature = "native")]
 impl SqliteBeaconStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path_ref = path.as_ref();
@@ -1037,6 +1054,7 @@ impl SqliteBeaconStore {
     }
 }
 
+#[cfg(feature = "native")]
 impl BeaconStore for SqliteBeaconStore {
     fn upsert_client(&self, record: BeaconClientRecord) -> Result<(), StoreError> {
         let json = serde_json::to_string(&record)?;

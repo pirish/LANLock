@@ -2,12 +2,14 @@
 //! lock-free atomic counters/histograms, constant-time Bearer token authentication, and
 //! lightweight `/livez` + `/readyz` health probe types (`FR-053`–`FR-060`).
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     fmt::Write as _,
     net::SocketAddr,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -196,11 +198,17 @@ impl ProbeResponse {
 }
 
 /// Current Unix wall-clock timestamp in whole seconds (used for `lanlock_process_start_time_seconds`).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn unix_now_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn unix_now_seconds() -> u64 {
+    0
 }
 
 /// Lock-free monotonically increasing Prometheus counter.

@@ -1,3 +1,4 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
     collections::{HashMap, VecDeque},
     sync::Mutex,
@@ -5,15 +6,18 @@ use std::{
 };
 
 use lanlock_proto::error::ReasonCode;
+#[cfg(not(target_arch = "wasm32"))]
 use uuid::Uuid;
 
 /// Monotonic sliding-window per-client rate limiter (immune to RTC wall-clock resets).
+#[cfg(not(target_arch = "wasm32"))]
 pub struct MonotonicRateLimiter {
     window: Duration,
     max_requests: usize,
     buckets: Mutex<HashMap<String, VecDeque<Instant>>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl MonotonicRateLimiter {
     pub fn new(window: Duration, max_requests: usize) -> Self {
         Self {

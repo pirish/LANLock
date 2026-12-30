@@ -190,6 +190,54 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  build-cloudflare-workers:
+    name: Build Cloudflare Workers Bundle (WASM + Wrangler)
+    needs: [verify, version]
+    if: needs.version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-wasm32-workers
+
+      - name: Compile release WASM binaries and package Workers tarball
+        env:
+          REL_TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          ./workers/scripts/build-workers.sh
+          mkdir -p dist
+          STAGE="dist/lanlock-cloudflare-workers-${REL_TAG}"
+          mkdir -p "${STAGE}/beacon/src" "${STAGE}/watchdog/src" "${STAGE}/docs"
+
+          for worker in beacon watchdog; do
+            cp "workers/${worker}/wrangler.toml" "${STAGE}/${worker}/"
+            cp "workers/${worker}/package.json" "${STAGE}/${worker}/"
+            cp "workers/${worker}/src/"*.mjs "${STAGE}/${worker}/src/"
+            cp "workers/${worker}/src/lanlock_workers_wasm.wasm" "${STAGE}/${worker}/src/"
+          done
+          cp docs/cloudflare-workers.md "${STAGE}/docs/"
+
+          tar -C dist -czf "dist/lanlock-cloudflare-workers-${REL_TAG}.tar.gz" \
+            "lanlock-cloudflare-workers-${REL_TAG}"
+          rm -rf "${STAGE}"
+          ls -lh dist/
+
+      - name: Upload Cloudflare Workers bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifacts-cloudflare-workers
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
   publish-docker:
     name: Build & Push Multi-Arch Docker Images (${{ matrix.component }})
     needs: [version, build-linux]
@@ -309,7 +357,7 @@ jobs:
 
   publish:
     name: Tag & Publish GitHub Release
-    needs: [version, build-linux, build-anaconda-noarch, publish-docker, publish-helm]
+    needs: [version, build-linux, build-anaconda-noarch, build-cloudflare-workers, publish-docker, publish-helm]
     if: needs.version.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:

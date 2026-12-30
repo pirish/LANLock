@@ -166,16 +166,28 @@ enum ServerAction {
         /// Explicitly opt in to destructive duress escalation on silence timeout (default: false).
         #[arg(long, default_value_t = false)]
         escalate_to_duress: bool,
+        #[arg(long)]
+        remote_url: Option<String>,
+        #[arg(long)]
+        admin_token_env: Option<String>,
     },
     List {
         #[arg(long, default_value = "/var/lib/lanlock-watchdog")]
         data_dir: PathBuf,
+        #[arg(long)]
+        remote_url: Option<String>,
+        #[arg(long)]
+        admin_token_env: Option<String>,
     },
     Remove {
         #[arg(long, default_value = "/var/lib/lanlock-watchdog")]
         data_dir: PathBuf,
         #[arg(long)]
         server_id: String,
+        #[arg(long)]
+        remote_url: Option<String>,
+        #[arg(long)]
+        admin_token_env: Option<String>,
     },
 }
 
@@ -202,6 +214,10 @@ enum TargetAction {
         ttl: u32,
         #[arg(long)]
         api_token_env: Option<String>,
+        #[arg(long)]
+        remote_url: Option<String>,
+        #[arg(long)]
+        admin_token_env: Option<String>,
     },
     AddDnsWebhook {
         #[arg(long, default_value = "/var/lib/lanlock-watchdog")]
@@ -220,6 +236,10 @@ enum TargetAction {
         verify_url: Option<String>,
         #[arg(long)]
         token_env: Option<String>,
+        #[arg(long)]
+        remote_url: Option<String>,
+        #[arg(long)]
+        admin_token_env: Option<String>,
     },
     AddRfc2136 {
         #[arg(long, default_value = "/var/lib/lanlock-watchdog")]
@@ -244,6 +264,10 @@ enum TargetAction {
         use_tcp: bool,
         #[arg(long)]
         tsig_secret_b64_env: Option<String>,
+        #[arg(long)]
+        remote_url: Option<String>,
+        #[arg(long)]
+        admin_token_env: Option<String>,
     },
     AddBeacon {
         #[arg(long, default_value = "/var/lib/lanlock-watchdog")]
@@ -258,6 +282,10 @@ enum TargetAction {
         allow_duress_escalation: bool,
         #[arg(long)]
         token_env: Option<String>,
+        #[arg(long)]
+        remote_url: Option<String>,
+        #[arg(long)]
+        admin_token_env: Option<String>,
     },
     AddHttpsWebhook {
         #[arg(long, default_value = "/var/lib/lanlock-watchdog")]
@@ -272,16 +300,28 @@ enum TargetAction {
         verify_url: Option<String>,
         #[arg(long)]
         token_env: Option<String>,
+        #[arg(long)]
+        remote_url: Option<String>,
+        #[arg(long)]
+        admin_token_env: Option<String>,
     },
     List {
         #[arg(long, default_value = "/var/lib/lanlock-watchdog")]
         data_dir: PathBuf,
+        #[arg(long)]
+        remote_url: Option<String>,
+        #[arg(long)]
+        admin_token_env: Option<String>,
     },
     Remove {
         #[arg(long, default_value = "/var/lib/lanlock-watchdog")]
         data_dir: PathBuf,
         #[arg(long)]
         target_id: Uuid,
+        #[arg(long)]
+        remote_url: Option<String>,
+        #[arg(long)]
+        admin_token_env: Option<String>,
     },
 }
 
@@ -298,16 +338,28 @@ enum AlertAction {
         format: CliAlertFormat,
         #[arg(long)]
         token_env: Option<String>,
+        #[arg(long)]
+        remote_url: Option<String>,
+        #[arg(long)]
+        admin_token_env: Option<String>,
     },
     List {
         #[arg(long, default_value = "/var/lib/lanlock-watchdog")]
         data_dir: PathBuf,
+        #[arg(long)]
+        remote_url: Option<String>,
+        #[arg(long)]
+        admin_token_env: Option<String>,
     },
     Remove {
         #[arg(long, default_value = "/var/lib/lanlock-watchdog")]
         data_dir: PathBuf,
         #[arg(long)]
         alert_id: Uuid,
+        #[arg(long)]
+        remote_url: Option<String>,
+        #[arg(long)]
+        admin_token_env: Option<String>,
     },
 }
 
@@ -409,7 +461,36 @@ async fn main() -> ExitCode {
                 allowed_cidrs,
                 allowed_asns,
                 escalate_to_duress,
+                remote_url,
+                admin_token_env,
             } => {
+                if let Some(url) = remote_url {
+                    let tok = match read_secret(
+                        admin_token_env.as_deref(),
+                        "Enter Watchdog admin token: ",
+                    ) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    let body = serde_json::json!({
+                        "server_id": server_id,
+                        "server_ed25519_pk_hex": server_pk_hex,
+                        "silence_timeout_secs": silence_timeout_secs,
+                        "warning_threshold_pct": warning_pct,
+                        "allowed_cidrs": allowed_cidrs,
+                        "allowed_asns": allowed_asns,
+                        "escalate_to_duress": escalate_to_duress,
+                    });
+                    return remote_admin_post(
+                        &format!("{}/v1/admin/servers", url.trim_end_matches('/')),
+                        &tok,
+                        &body,
+                    )
+                    .await;
+                }
                 let state =
                     match load_watchdog_runtime(&data_dir, Arc::new(TableAsnResolver::default())) {
                         Ok(s) => s,
@@ -460,7 +541,28 @@ async fn main() -> ExitCode {
                 );
                 ExitCode::SUCCESS
             }
-            ServerAction::List { data_dir } => {
+            ServerAction::List {
+                data_dir,
+                remote_url,
+                admin_token_env,
+            } => {
+                if let Some(url) = remote_url {
+                    let tok = match read_secret(
+                        admin_token_env.as_deref(),
+                        "Enter Watchdog admin token: ",
+                    ) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    return remote_admin_get(
+                        &format!("{}/v1/admin/servers", url.trim_end_matches('/')),
+                        &tok,
+                    )
+                    .await;
+                }
                 let state =
                     match load_watchdog_runtime(&data_dir, Arc::new(TableAsnResolver::default())) {
                         Ok(s) => s,
@@ -479,7 +581,26 @@ async fn main() -> ExitCode {
             ServerAction::Remove {
                 data_dir,
                 server_id,
+                remote_url,
+                admin_token_env,
             } => {
+                if let Some(url) = remote_url {
+                    let tok = match read_secret(
+                        admin_token_env.as_deref(),
+                        "Enter Watchdog admin token: ",
+                    ) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    return remote_admin_delete(
+                        &format!("{}/v1/admin/servers/{server_id}", url.trim_end_matches('/')),
+                        &tok,
+                    )
+                    .await;
+                }
                 let state =
                     match load_watchdog_runtime(&data_dir, Arc::new(TableAsnResolver::default())) {
                         Ok(s) => s,
@@ -516,21 +637,28 @@ async fn main() -> ExitCode {
                 canary_id,
                 ttl,
                 api_token_env,
-            } => add_target_cli(
-                &data_dir,
-                server_id,
-                name,
-                DeadManTargetKind::DnsCloudflare {
-                    api_base_url,
-                    zone_id,
-                    record_id,
-                    record_name,
-                    canary_id,
-                    ttl,
-                },
-                api_token_env.as_deref(),
-                "Enter Cloudflare API token: ",
-            ),
+                remote_url,
+                admin_token_env,
+            } => {
+                add_target_cli(
+                    &data_dir,
+                    server_id,
+                    name,
+                    DeadManTargetKind::DnsCloudflare {
+                        api_base_url,
+                        zone_id,
+                        record_id,
+                        record_name,
+                        canary_id,
+                        ttl,
+                    },
+                    api_token_env.as_deref(),
+                    "Enter Cloudflare API token: ",
+                    remote_url.as_deref(),
+                    admin_token_env.as_deref(),
+                )
+                .await
+            }
             TargetAction::AddDnsWebhook {
                 data_dir,
                 server_id,
@@ -540,19 +668,26 @@ async fn main() -> ExitCode {
                 canary_id,
                 verify_url,
                 token_env,
-            } => add_target_cli(
-                &data_dir,
-                server_id,
-                name,
-                DeadManTargetKind::DnsWebhook {
-                    endpoint_url,
-                    record_name,
-                    canary_id,
-                    verify_url,
-                },
-                token_env.as_deref(),
-                "Enter DNS webhook bearer token (blank for none): ",
-            ),
+                remote_url,
+                admin_token_env,
+            } => {
+                add_target_cli(
+                    &data_dir,
+                    server_id,
+                    name,
+                    DeadManTargetKind::DnsWebhook {
+                        endpoint_url,
+                        record_name,
+                        canary_id,
+                        verify_url,
+                    },
+                    token_env.as_deref(),
+                    "Enter DNS webhook bearer token (blank for none): ",
+                    remote_url.as_deref(),
+                    admin_token_env.as_deref(),
+                )
+                .await
+            }
             TargetAction::AddRfc2136 {
                 data_dir,
                 server_id,
@@ -565,22 +700,29 @@ async fn main() -> ExitCode {
                 ttl,
                 use_tcp,
                 tsig_secret_b64_env,
-            } => add_target_cli(
-                &data_dir,
-                server_id,
-                name,
-                DeadManTargetKind::DnsRfc2136 {
-                    server_addr,
-                    zone,
-                    record_name,
-                    canary_id,
-                    tsig_key_name,
-                    ttl,
-                    use_tcp,
-                },
-                tsig_secret_b64_env.as_deref(),
-                "Enter RFC 2136 TSIG base64 shared secret: ",
-            ),
+                remote_url,
+                admin_token_env,
+            } => {
+                add_target_cli(
+                    &data_dir,
+                    server_id,
+                    name,
+                    DeadManTargetKind::DnsRfc2136 {
+                        server_addr,
+                        zone,
+                        record_name,
+                        canary_id,
+                        tsig_key_name,
+                        ttl,
+                        use_tcp,
+                    },
+                    tsig_secret_b64_env.as_deref(),
+                    "Enter RFC 2136 TSIG base64 shared secret: ",
+                    remote_url.as_deref(),
+                    admin_token_env.as_deref(),
+                )
+                .await
+            }
             TargetAction::AddBeacon {
                 data_dir,
                 server_id,
@@ -588,18 +730,25 @@ async fn main() -> ExitCode {
                 admin_base_url,
                 allow_duress_escalation,
                 token_env,
-            } => add_target_cli(
-                &data_dir,
-                server_id,
-                name,
-                DeadManTargetKind::HttpsBeacon {
-                    admin_base_url,
-                    scope: PanicScope::Global,
-                    allow_duress_escalation,
-                },
-                token_env.as_deref(),
-                "Enter off-site beacon DeadmanAdmin/PanicAdmin bearer token: ",
-            ),
+                remote_url,
+                admin_token_env,
+            } => {
+                add_target_cli(
+                    &data_dir,
+                    server_id,
+                    name,
+                    DeadManTargetKind::HttpsBeacon {
+                        admin_base_url,
+                        scope: PanicScope::Global,
+                        allow_duress_escalation,
+                    },
+                    token_env.as_deref(),
+                    "Enter off-site beacon DeadmanAdmin/PanicAdmin bearer token: ",
+                    remote_url.as_deref(),
+                    admin_token_env.as_deref(),
+                )
+                .await
+            }
             TargetAction::AddHttpsWebhook {
                 data_dir,
                 server_id,
@@ -607,18 +756,46 @@ async fn main() -> ExitCode {
                 endpoint_url,
                 verify_url,
                 token_env,
-            } => add_target_cli(
-                &data_dir,
-                server_id,
-                name,
-                DeadManTargetKind::HttpsWebhook {
-                    endpoint_url,
-                    verify_url,
-                },
-                token_env.as_deref(),
-                "Enter HTTPS webhook bearer token (blank for none): ",
-            ),
-            TargetAction::List { data_dir } => {
+                remote_url,
+                admin_token_env,
+            } => {
+                add_target_cli(
+                    &data_dir,
+                    server_id,
+                    name,
+                    DeadManTargetKind::HttpsWebhook {
+                        endpoint_url,
+                        verify_url,
+                    },
+                    token_env.as_deref(),
+                    "Enter HTTPS webhook bearer token (blank for none): ",
+                    remote_url.as_deref(),
+                    admin_token_env.as_deref(),
+                )
+                .await
+            }
+            TargetAction::List {
+                data_dir,
+                remote_url,
+                admin_token_env,
+            } => {
+                if let Some(url) = remote_url {
+                    let tok = match read_secret(
+                        admin_token_env.as_deref(),
+                        "Enter Watchdog admin token: ",
+                    ) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    return remote_admin_get(
+                        &format!("{}/v1/admin/targets", url.trim_end_matches('/')),
+                        &tok,
+                    )
+                    .await;
+                }
                 let state =
                     match load_watchdog_runtime(&data_dir, Arc::new(TableAsnResolver::default())) {
                         Ok(s) => s,
@@ -637,7 +814,26 @@ async fn main() -> ExitCode {
             TargetAction::Remove {
                 data_dir,
                 target_id,
+                remote_url,
+                admin_token_env,
             } => {
+                if let Some(url) = remote_url {
+                    let tok = match read_secret(
+                        admin_token_env.as_deref(),
+                        "Enter Watchdog admin token: ",
+                    ) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    return remote_admin_delete(
+                        &format!("{}/v1/admin/targets/{target_id}", url.trim_end_matches('/')),
+                        &tok,
+                    )
+                    .await;
+                }
                 let state =
                     match load_watchdog_runtime(&data_dir, Arc::new(TableAsnResolver::default())) {
                         Ok(s) => s,
@@ -669,7 +865,38 @@ async fn main() -> ExitCode {
                 url,
                 format,
                 token_env,
+                remote_url,
+                admin_token_env,
             } => {
+                if let Some(rurl) = remote_url {
+                    let tok = match read_secret(
+                        admin_token_env.as_deref(),
+                        "Enter Watchdog admin token: ",
+                    ) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    let alert_secret = token_env
+                        .and_then(|v| std::env::var(v).ok())
+                        .filter(|s| !s.trim().is_empty());
+                    let fmt: AlertWebhookFormat = format.into();
+                    let body = serde_json::json!({
+                        "name": name,
+                        "endpoint_url": url,
+                        "format": fmt,
+                        "secret": alert_secret,
+                        "enabled": true,
+                    });
+                    return remote_admin_post(
+                        &format!("{}/v1/admin/alerts", rurl.trim_end_matches('/')),
+                        &tok,
+                        &body,
+                    )
+                    .await;
+                }
                 let state =
                     match load_watchdog_runtime(&data_dir, Arc::new(TableAsnResolver::default())) {
                         Ok(s) => s,
@@ -706,7 +933,28 @@ async fn main() -> ExitCode {
                 println!("Added alert webhook '{name}' ({aid})");
                 ExitCode::SUCCESS
             }
-            AlertAction::List { data_dir } => {
+            AlertAction::List {
+                data_dir,
+                remote_url,
+                admin_token_env,
+            } => {
+                if let Some(url) = remote_url {
+                    let tok = match read_secret(
+                        admin_token_env.as_deref(),
+                        "Enter Watchdog admin token: ",
+                    ) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    return remote_admin_get(
+                        &format!("{}/v1/admin/alerts", url.trim_end_matches('/')),
+                        &tok,
+                    )
+                    .await;
+                }
                 let state =
                     match load_watchdog_runtime(&data_dir, Arc::new(TableAsnResolver::default())) {
                         Ok(s) => s,
@@ -722,7 +970,29 @@ async fn main() -> ExitCode {
                 );
                 ExitCode::SUCCESS
             }
-            AlertAction::Remove { data_dir, alert_id } => {
+            AlertAction::Remove {
+                data_dir,
+                alert_id,
+                remote_url,
+                admin_token_env,
+            } => {
+                if let Some(url) = remote_url {
+                    let tok = match read_secret(
+                        admin_token_env.as_deref(),
+                        "Enter Watchdog admin token: ",
+                    ) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    return remote_admin_delete(
+                        &format!("{}/v1/admin/alerts/{alert_id}", url.trim_end_matches('/')),
+                        &tok,
+                    )
+                    .await;
+                }
                 let state =
                     match load_watchdog_runtime(&data_dir, Arc::new(TableAsnResolver::default())) {
                         Ok(s) => s,
@@ -1042,25 +1312,50 @@ async fn main() -> ExitCode {
     }
 }
 
-fn add_target_cli(
+#[allow(clippy::too_many_arguments)]
+async fn add_target_cli(
     data_dir: &Path,
     server_id: String,
     name: String,
     kind: DeadManTargetKind,
     secret_env: Option<&str>,
     prompt: &str,
+    remote_url: Option<&str>,
+    admin_token_env: Option<&str>,
 ) -> ExitCode {
-    let state = match load_watchdog_runtime(data_dir, Arc::new(TableAsnResolver::default())) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("lanlock-watchdog: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
     let secret = match read_secret(secret_env, prompt) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(url) = remote_url {
+        let tok = match read_secret(admin_token_env, "Enter Watchdog admin token: ") {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let body = serde_json::json!({
+            "server_id": server_id,
+            "name": name,
+            "kind": kind,
+            "secret": secret.as_str(),
+            "enabled": true,
+        });
+        return remote_admin_post(
+            &format!("{}/v1/admin/targets", url.trim_end_matches('/')),
+            &tok,
+            &body,
+        )
+        .await;
+    }
+    let state = match load_watchdog_runtime(data_dir, Arc::new(TableAsnResolver::default())) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("lanlock-watchdog: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -1101,7 +1396,9 @@ async fn remote_admin_get(url: &str, token: &str) -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(resp) => {
-            eprintln!("remote admin GET failed: HTTP {}", resp.status().as_u16());
+            let code = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            eprintln!("remote admin GET failed: HTTP {code} {body}");
             ExitCode::FAILURE
         }
         Err(e) => {
@@ -1126,11 +1423,38 @@ async fn remote_admin_post(url: &str, token: &str, body: &serde_json::Value) -> 
             ExitCode::SUCCESS
         }
         Ok(resp) => {
-            eprintln!("remote admin POST failed: HTTP {}", resp.status().as_u16());
+            let code = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            eprintln!("remote admin POST failed: HTTP {code} {body}");
             ExitCode::FAILURE
         }
         Err(e) => {
             eprintln!("remote admin POST error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn remote_admin_delete(url: &str, token: &str) -> ExitCode {
+    let client = reqwest::Client::new();
+    match client
+        .delete(url)
+        .header("authorization", format!("Bearer {}", token.trim()))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            println!("{}", resp.text().await.unwrap_or_default());
+            ExitCode::SUCCESS
+        }
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            eprintln!("remote admin DELETE failed: HTTP {code} {body}");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("remote admin DELETE error: {e}");
             ExitCode::FAILURE
         }
     }

@@ -1,0 +1,15 @@
+{
+  "name": "lanlock-beacon-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "LAN Lock Off-Site Beacon on Cloudflare Workers + SQLite Durable Objects",
+  "scripts": {
+    "build": "bash ../scripts/build-workers.sh",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.14.0"
+  }
+}

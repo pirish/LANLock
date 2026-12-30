@@ -10,6 +10,10 @@ members = [
     "crates/lanlock-enroll",
     "crates/lanlock-watchdog",
     "crates/lanlock-tui",
+    "crates/lanlock-workers-core",
+]
+exclude = [
+    "crates/lanlock-workers-wasm",
 ]
 
 [workspace.package]
@@ -37,6 +41,7 @@ lanlock-client = { path = "crates/lanlock-client" }
 lanlock-enroll = { path = "crates/lanlock-enroll" }
 lanlock-watchdog = { path = "crates/lanlock-watchdog" }
 lanlock-tui = { path = "crates/lanlock-tui" }
+lanlock-workers-core = { path = "crates/lanlock-workers-core" }
 
 argon2 = "0.5"
 aws-lc-rs = "1"
@@ -98,6 +103,7 @@ lanlock-enroll.workspace = true
 [dev-dependencies]
 lanlock-watchdog.workspace = true
 lanlock-tui.workspace = true
+lanlock-workers-core.workspace = true
 axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
